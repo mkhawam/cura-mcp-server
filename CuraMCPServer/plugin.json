@@ -1,0 +1,9 @@
+{
+    "name": "MCP Server",
+    "author": "cura-mcp-server",
+    "version": "0.1.0",
+    "description": "Runs a local Model Context Protocol server (http://127.0.0.1:7789/mcp) so AI assistants can load models, change settings, slice and export G-code in this Cura window.",
+    "api": 8,
+    "supported_sdk_versions": ["8.0.0"],
+    "i18n-catalog": "cura"
+}

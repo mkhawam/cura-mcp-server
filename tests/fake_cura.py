@@ -1,0 +1,1003 @@
+"""Stub UM / cura / PyQt6 modules: just enough of Cura for cura_tools.py to run offline.
+
+``install()`` puts the fake modules into sys.modules and returns a FakeCura
+environment with a fake Qt main thread (a worker thread draining a queue that
+``callLater`` feeds), a scene, setting stacks and a backend that emits state
+changes on a timer.
+"""
+
+import enum
+import math
+import queue
+import sys
+import threading
+import types
+import zlib
+import struct
+
+
+# ---------------------------------------------------------------- utilities
+class Signal:
+    def __init__(self):
+        self._slots = []
+
+    def connect(self, slot):
+        self._slots.append(slot)
+
+    def disconnect(self, slot):
+        self._slots.remove(slot)
+
+    def emit(self, *args):
+        for slot in list(self._slots):
+            slot(*args)
+
+
+class Vector:
+    def __init__(self, x=0.0, y=0.0, z=0.0):
+        self.x, self.y, self.z = float(x), float(y), float(z)
+
+    def __add__(self, o):
+        return Vector(self.x + o.x, self.y + o.y, self.z + o.z)
+
+    def __sub__(self, o):
+        return Vector(self.x - o.x, self.y - o.y, self.z - o.z)
+
+    def __neg__(self):
+        return Vector(-self.x, -self.y, -self.z)
+
+    def __mul__(self, s):
+        if isinstance(s, Vector):
+            return Vector(self.x * s.x, self.y * s.y, self.z * s.z)
+        return Vector(self.x * s, self.y * s, self.z * s)
+
+    def __truediv__(self, s):
+        return Vector(self.x / s, self.y / s, self.z / s)
+
+    def __repr__(self):
+        return "Vector(%.3f, %.3f, %.3f)" % (self.x, self.y, self.z)
+
+
+class Quaternion:
+    def __init__(self, angle=0.0, axis=None):
+        self.angle = angle
+        self.axis = axis or Vector(0, 1, 0)
+
+    @staticmethod
+    def fromAngleAxis(angle, axis):  # noqa: N802
+        return Quaternion(angle, axis)
+
+    def matrix(self):
+        ax = self.axis
+        n = math.sqrt(ax.x ** 2 + ax.y ** 2 + ax.z ** 2)
+        x, y, z = ax.x / n, ax.y / n, ax.z / n
+        c, s = math.cos(self.angle), math.sin(self.angle)
+        t = 1 - c
+        return [
+            [t * x * x + c, t * x * y - s * z, t * x * z + s * y],
+            [t * x * y + s * z, t * y * y + c, t * y * z - s * x],
+            [t * x * z - s * y, t * y * z + s * x, t * z * z + c],
+        ]
+
+
+def _matmul(a, b):
+    return [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+
+
+class AxisAlignedBox:
+    def __init__(self, minimum, maximum):
+        self._min, self._max = minimum, maximum
+
+    width = property(lambda self: self._max.x - self._min.x)
+    height = property(lambda self: self._max.y - self._min.y)
+    depth = property(lambda self: self._max.z - self._min.z)
+    center = property(lambda self: Vector((self._min.x + self._max.x) / 2, (self._min.y + self._max.y) / 2,
+                                          (self._min.z + self._max.z) / 2))
+    left = property(lambda self: self._min.x)
+    right = property(lambda self: self._max.x)
+    bottom = property(lambda self: self._min.y)
+    top = property(lambda self: self._max.y)
+    back = property(lambda self: self._min.z)
+    front = property(lambda self: self._max.z)
+
+    def isValid(self):  # noqa: N802
+        return True
+
+
+# -------------------------------------------------------------------- scene
+class MeshData:
+    def __init__(self, file_name):
+        self._file_name = file_name
+
+    def getFileName(self):  # noqa: N802
+        return self._file_name
+
+
+class SceneNode:
+    def __init__(self, name="", half_extents=(10, 10, 10), file_name=None, parent=None, sliceable=True):
+        self._name = name
+        self._half = Vector(*half_extents)  # scene axes (x, y-up, z)
+        self._position = Vector()
+        self._scale = Vector(1, 1, 1)
+        self._orientation = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+        self._children = []
+        self._parent = None
+        self._sliceable = sliceable
+        self._mesh = MeshData(file_name) if sliceable else None
+        self._outside = False
+        if parent is not None:
+            parent.addChild(self)
+
+    def addChild(self, child):  # noqa: N802
+        child._parent = self
+        self._children.append(child)
+
+    def removeChild(self, child):  # noqa: N802
+        self._children.remove(child)
+        child._parent = None
+
+    def getChildren(self):  # noqa: N802
+        return list(self._children)
+
+    def getParent(self):  # noqa: N802
+        return self._parent
+
+    def getName(self):  # noqa: N802
+        return self._name
+
+    def getMeshData(self):  # noqa: N802
+        return self._mesh
+
+    def callDecoration(self, name):  # noqa: N802
+        if not self._sliceable:
+            return None
+        return {"isSliceable": True, "isGroup": False, "getBuildPlateNumber": 0,
+                "getActiveExtruderPosition": "0"}.get(name)
+
+    def isOutsideBuildArea(self):  # noqa: N802
+        return self._outside
+
+    def getPosition(self):  # noqa: N802
+        return Vector(self._position.x, self._position.y, self._position.z)
+
+    def getScale(self):  # noqa: N802
+        return Vector(self._scale.x, self._scale.y, self._scale.z)
+
+    def setScale(self, scale):  # noqa: N802
+        # Like Uranium's setScale(..., World): the position is scaled along with the mesh.
+        old = self._scale
+        self._position = Vector(self._position.x * scale.x / old.x, self._position.y * scale.y / old.y,
+                                self._position.z * scale.z / old.z)
+        self._scale = Vector(scale.x, scale.y, scale.z)
+
+    def translate(self, delta):
+        self._position = self._position + delta
+
+    def rotate(self, quaternion):
+        self._orientation = _matmul(quaternion.matrix(), self._orientation)
+
+    def getBoundingBox(self):  # noqa: N802
+        if not self._sliceable:
+            return None
+        h = self._half * self._scale
+        xs, ys, zs = [], [], []
+        for sx in (-1, 1):
+            for sy in (-1, 1):
+                for sz in (-1, 1):
+                    p = (sx * h.x, sy * h.y, sz * h.z)
+                    r = [sum(self._orientation[i][k] * p[k] for k in range(3)) for i in range(3)]
+                    xs.append(r[0] + self._position.x)
+                    ys.append(r[1] + self._position.y)
+                    zs.append(r[2] + self._position.z)
+        return AxisAlignedBox(Vector(min(xs), min(ys), min(zs)), Vector(max(xs), max(ys), max(zs)))
+
+
+def DepthFirstIterator(root):  # noqa: N802
+    yield root
+    for child in root.getChildren():
+        yield from DepthFirstIterator(child)
+
+
+class Operation:
+    def push(self):
+        self.redo()
+
+
+class TranslateOperation(Operation):
+    def __init__(self, node, translation, set_position=False):
+        self.node, self.translation = node, translation
+
+    def redo(self):
+        self.node.translate(self.translation)
+
+
+class RotateOperation(Operation):
+    def __init__(self, node, rotation, rotate_around_point=None):
+        self.node, self.rotation = node, rotation
+
+    def redo(self):
+        self.node.rotate(self.rotation)
+
+
+class ScaleOperation(Operation):
+    def __init__(self, node, scale, set_scale=False, **kwargs):
+        assert set_scale, "cura_tools should use set_scale=True"
+        self.node, self.scale = node, scale
+
+    def redo(self):
+        self.node.setScale(self.scale)
+
+
+class RemoveSceneNodeOperation(Operation):
+    def __init__(self, node):
+        self.node = node
+
+    def redo(self):
+        self.node.getParent().removeChild(self.node)
+
+
+class GroupedOperation(Operation):
+    def __init__(self):
+        self.ops = []
+
+    def addOperation(self, op):  # noqa: N802
+        self.ops.append(op)
+
+    def redo(self):
+        for op in self.ops:
+            op.redo()
+
+
+class Selection:
+    selected = set()
+
+    @classmethod
+    def isSelected(cls, node):  # noqa: N802
+        return id(node) in cls.selected
+
+    @classmethod
+    def remove(cls, node):
+        cls.selected.discard(id(node))
+
+
+# ----------------------------------------------------------------- settings
+class Definition:
+    def __init__(self, key, label, type_, unit="", description="", options=None):
+        self.key, self.label, self.type, self.unit = key, label, type_, unit
+        self.description = description or label
+        self.options = options or {}
+
+
+SETTINGS = {
+    # key: (label, type, unit, default, per_extruder, extra props)
+    "layer_height": ("Layer Height", "float", "mm", 0.2, False,
+                     {"minimum_value": 0.001, "maximum_value_warning": 0.32}),
+    "infill_sparse_density": ("Infill Density", "float", "%", 20.0, True,
+                              {"minimum_value": 0, "maximum_value_warning": 100}),
+    "wall_line_count": ("Wall Line Count", "int", "", 2, True, {"minimum_value": 0}),
+    "support_enable": ("Generate Support", "bool", "", False, False, {}),
+    "support_angle": ("Support Overhang Angle", "float", "°", 50.0, True,
+                      {"minimum_value": 0, "maximum_value": 90, "enabled": "support_enable"}),
+    "adhesion_type": ("Build Plate Adhesion Type", "enum", "", "skirt", False,
+                      {"options": {"skirt": "Skirt", "brim": "Brim", "raft": "Raft", "none": "None"}}),
+    "brim_width": ("Brim Width", "float", "mm", 8.0, True, {"minimum_value": 0}),
+    "magic_spiralize": ("Spiralize Outer Contour", "bool", "", False, False, {"error_when": True}),
+    "machine_width": ("Machine Width", "float", "mm", 220.0, False, {}),
+    "machine_depth": ("Machine Depth", "float", "mm", 220.0, False, {}),
+    "machine_height": ("Machine Height", "float", "mm", 250.0, False, {}),
+    "machine_shape": ("Build Plate Shape", "enum", "", "rectangular", False,
+                      {"options": {"rectangular": "Rectangular", "elliptic": "Elliptic"}}),
+    "machine_center_is_zero": ("Is Center Origin", "bool", "", False, False, {}),
+    "machine_gcode_flavor": ("G-code Flavor", "enum", "", "RepRap (Marlin/Sprinter)", False,
+                             {"options": {"RepRap (Marlin/Sprinter)": "Marlin"}}),
+    "machine_nozzle_size": ("Nozzle Diameter", "float", "mm", 0.4, True, {}),
+    "material_diameter": ("Diameter", "float", "mm", 1.75, True, {}),
+    "support": ("Support", "category", "", None, False, {}),
+}
+
+
+class DefinitionContainer:
+    def __init__(self, id_, name):
+        self._id, self._name = id_, name
+        self._defs = {}
+        for key, (label, type_, unit, _d, _p, extra) in SETTINGS.items():
+            self._defs[key] = Definition(key, label, type_, unit, options=extra.get("options"))
+
+    def getId(self):  # noqa: N802
+        return self._id
+
+    def getName(self):  # noqa: N802
+        return self._name
+
+    def findDefinitions(self, **kwargs):  # noqa: N802
+        if "key" in kwargs:
+            d = self._defs.get(kwargs["key"])
+            return [d] if d else []
+        return list(self._defs.values())
+
+
+class InstanceContainer:
+    def __init__(self, id_="user", name="user"):
+        self._id, self._name = id_, name
+        self.values = {}
+
+    def getId(self):  # noqa: N802
+        return self._id
+
+    def getName(self):  # noqa: N802
+        return self._name
+
+    def getMetaDataEntry(self, key, default=None):  # noqa: N802
+        return default
+
+    def setProperty(self, key, prop, value):  # noqa: N802
+        assert prop == "value"
+        self.values[key] = value
+
+    def removeInstance(self, key):  # noqa: N802
+        self.values.pop(key, None)
+
+    def getProperty(self, key, prop):  # noqa: N802
+        return self.values.get(key) if prop == "value" else None
+
+    def getAllKeys(self):  # noqa: N802
+        return set(self.values)
+
+    def clear(self):
+        self.values.clear()
+
+
+class MetaContainer(InstanceContainer):
+    def __init__(self, id_, name, meta):
+        super().__init__(id_, name)
+        self._meta = meta
+
+    def getMetaDataEntry(self, key, default=None):  # noqa: N802
+        return self._meta.get(key, default)
+
+
+class Stack:
+    def __init__(self, id_, name, definition, global_stack=None, position=None):
+        self._id, self._name = id_, name
+        self.definition = definition
+        self.userChanges = InstanceContainer()
+        self.qualityChanges = InstanceContainer("empty_quality_changes", "empty")
+        self._global = global_stack
+        self._position = position
+        self.extruderList = []
+        self.isEnabled = True
+        self.material = MetaContainer("generic_pla", "Generic PLA",
+                                      {"brand": "Generic", "material": "PLA", "color_code": "#ffc924",
+                                       "base_file": "generic_pla"})
+        self.variant = MetaContainer("v04", "0.4mm Nozzle", {"name": "0.4mm Nozzle"})
+        self.intent = None
+        self.error_keys = []
+
+    def getId(self):  # noqa: N802
+        return self._id
+
+    def getName(self):  # noqa: N802
+        return self._name
+
+    def getMetaDataEntry(self, key, default=None):  # noqa: N802
+        if key == "position" and self._position is not None:
+            return str(self._position)
+        return default
+
+    def _validate(self, key, extra):
+        value = self.getProperty(key, "value")
+        if "error_when" in extra and value == extra["error_when"]:
+            return ValidatorState.Invalid
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return ValidatorState.Valid
+        for prop, state, low in (("minimum_value", ValidatorState.MinimumError, True),
+                                 ("maximum_value", ValidatorState.MaximumError, False),
+                                 ("minimum_value_warning", ValidatorState.MinimumWarning, True),
+                                 ("maximum_value_warning", ValidatorState.MaximumWarning, False)):
+            limit = extra.get(prop)
+            if limit is not None and ((low and value < limit) or (not low and value > limit)):
+                return state
+        return ValidatorState.Valid
+
+    def getErrorKeys(self):  # noqa: N802
+        return list(self.error_keys)
+
+    def getProperty(self, key, prop):  # noqa: N802
+        if key not in SETTINGS:
+            return None
+        label, type_, unit, default, per_extruder, extra = SETTINGS[key]
+        if prop == "value":
+            if key in self.userChanges.values:
+                return self.userChanges.values[key]
+            if self._global is not None and (not per_extruder or key in self._global.userChanges.values):
+                return self._global.getProperty(key, "value")
+            return default
+        if prop == "settable_per_extruder":
+            return per_extruder
+        if prop == "type":
+            return type_
+        if prop == "enabled":
+            condition = extra.get("enabled")
+            if condition:
+                root = self._global or self
+                return bool(root.getProperty(condition, "value"))
+            return True
+        if prop == "limit_to_extruder":
+            return "-1"
+        if prop == "validationState":
+            return self._validate(key, extra)
+        return extra.get(prop)
+
+
+class ValidatorState(enum.Enum):
+    Exception = "Exception"
+    Valid = "Valid"
+    Invalid = "Invalid"
+    MinimumError = "MinimumError"
+    MinimumWarning = "MinimumWarning"
+    MaximumError = "MaximumError"
+    MaximumWarning = "MaximumWarning"
+
+
+# ------------------------------------------------------------------ backend
+class BackendState(enum.IntEnum):
+    NotStarted = 1
+    Processing = 2
+    Done = 3
+    Error = 4
+    Disabled = 5
+
+
+class FakeMessage:
+    def __init__(self, text):
+        self._text = text
+
+    def getText(self):  # noqa: N802
+        return self._text
+
+
+class Duration:
+    def __init__(self, seconds=0):
+        self.seconds = int(seconds)
+
+    def __int__(self):
+        return self.seconds
+
+
+class PrintInformation:
+    def __init__(self):
+        self.currentPrintTime = Duration(0)
+        self._features = {}
+        self.materialLengths = []
+        self.materialWeights = []
+        self.materialCosts = []
+        self.materialNames = []
+        self.jobName = "CFFF_cube"
+
+    def printTimes(self):  # noqa: N802
+        return self._features
+
+
+class Backend:
+    def __init__(self, env):
+        self._env = env
+        self._backend_state = BackendState.NotStarted
+        self._error_message = None
+        self.backendStateChange = Signal()
+        self.force_slice_calls = 0
+        self.slice_delay = 0.05
+
+    def setState(self, state):  # noqa: N802
+        if state != self._backend_state:
+            self._backend_state = state
+            self.backendStateChange.emit(state)
+
+    def forceSlice(self):  # noqa: N802
+        self.force_slice_calls += 1
+        self.setState(BackendState.NotStarted)
+        env = self._env
+
+        def processing():
+            self.setState(BackendState.Processing)
+            threading.Timer(self.slice_delay, lambda: env.app.callLater(finish)).start()
+
+        def finish():
+            stack = env.global_stack
+            if stack.getProperty("layer_height", "value") > 0.3:
+                stack.error_keys = ["layer_height"]
+                self._error_message = FakeMessage("Unable to slice with the current settings. "
+                                                  "The following settings have errors: Layer Height")
+                self.setState(BackendState.Error)
+                return
+            stack.error_keys = []
+            info = env.app.print_information
+            info.currentPrintTime = Duration(3725)
+            info._features = {"inset_0": Duration(1000), "infill": Duration(2725), "support": Duration(0)}
+            info.materialLengths = [1.234]
+            info.materialWeights = [3.68]
+            info.materialCosts = [0.09]
+            info.materialNames = ["PLA"]
+            scene = env.app.scene
+            scene.gcode_dict = {0: [";FLAVOR:Marlin\n;TIME:3725\n", "G28\n", "G1 X10 Y10\n", "M84\n"]}
+            self.setState(BackendState.Done)
+
+        threading.Timer(self.slice_delay, lambda: env.app.callLater(processing)).start()
+
+
+class GCodeWriter:
+    def write(self, stream, nodes, mode):
+        gcode = getattr(_ENV.app.scene, "gcode_dict", {}).get(0)
+        if gcode is None:
+            return False
+        for line in gcode:
+            stream.write(line)
+        stream.write(";SETTING_3 {\"global_quality\": \"fake\"}\n")
+        return True
+
+
+class PostProcessingPlugin:
+    def __init__(self):
+        self._script_list = []
+        self.executions = 0
+
+    def execute(self, output_device):
+        self.executions += 1
+        gcode = _ENV.app.scene.gcode_dict[0]
+        if ";POSTPROCESSED" not in gcode[0]:
+            gcode[0] += ";POSTPROCESSED\n"
+
+
+class PluginRegistry:
+    _instance = None
+
+    def __init__(self):
+        self.plugins = {"GCodeWriter": GCodeWriter(), "PostProcessingPlugin": PostProcessingPlugin()}
+
+    @classmethod
+    def getInstance(cls):  # noqa: N802
+        if cls._instance is None:
+            cls._instance = PluginRegistry()
+        return cls._instance
+
+    def getPluginObject(self, plugin_id):  # noqa: N802
+        return self.plugins[plugin_id]
+
+
+# ------------------------------------------------------------- application
+class QUrl:
+    def __init__(self, path=""):
+        self._path = path
+
+    @staticmethod
+    def fromLocalFile(path):  # noqa: N802
+        return QUrl(path.replace("\\", "/"))
+
+    def toLocalFile(self):  # noqa: N802
+        return self._path
+
+
+def _png_bytes(width, height):
+    raw = b"".join(b"\x00" + b"\x80\x80\x80" * width for _ in range(height))
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+class QImage:
+    def __init__(self, width, height):
+        self._w, self._h = width, height
+
+    def width(self):
+        return self._w
+
+    def height(self):
+        return self._h
+
+    def isNull(self):  # noqa: N802
+        return False
+
+    def pixel(self, x, y):
+        return (x * 31 + y * 17) & 0xFFFFFF
+
+    def scaledToWidth(self, width, mode=None):  # noqa: N802
+        return QImage(width, max(1, int(self._h * width / self._w)))
+
+    def save(self, buffer, fmt):
+        buffer._data = _png_bytes(self._w, self._h)
+        return True
+
+
+class QBuffer:
+    def __init__(self):
+        self._data = b""
+
+    def open(self, mode):
+        return True
+
+    def data(self):
+        return self._data
+
+    def close(self):
+        pass
+
+
+class Snapshot:
+    calls = []
+
+    @staticmethod
+    def snapshot(width=300, height=300):
+        Snapshot.calls.append((width, height))
+        assert threading.current_thread() is _ENV.main_thread, "snapshot must run on the main thread"
+        return QImage(width, height)
+
+    @staticmethod
+    def isometricSnapshot(width=300, height=300, node=None):  # noqa: N802
+        return QImage(width, height)
+
+
+class MainWindow:
+    def grabWindow(self):  # noqa: N802
+        raise AssertionError("cura_tools should grab the window from its screen first")
+
+    def winId(self):  # noqa: N802
+        return 1234
+
+    def screen(self):
+        return types.SimpleNamespace(
+            grabWindow=lambda win_id: types.SimpleNamespace(toImage=lambda: QImage(1600, 900)))
+
+
+class Preferences:
+    def __init__(self):
+        self.values = {"general/auto_slice": False, "physics/automatic_drop_down": True}
+
+    def getValue(self, key):  # noqa: N802
+        return self.values.get(key)
+
+    def addPreference(self, key, default):  # noqa: N802
+        self.values.setdefault(key, default)
+
+
+class QualityGroup:
+    def __init__(self, name, quality_type, layer_height, available=True):
+        self.name, self.quality_type = name, quality_type
+        self.layer_height = layer_height
+        self.is_available = available
+        self.is_experimental = False
+
+
+class MachineManager:
+    def __init__(self, env):
+        self._env = env
+        self.activeQualityType = "normal"
+        self.activeIntentCategory = "default"
+        self.isActiveQualitySupported = True
+        self.set_quality_calls = []
+
+    @property
+    def activeQualityOrQualityChangesName(self):  # noqa: N802
+        return {"normal": "Normal", "draft": "Draft", "fine": "Fine"}[self.activeQualityType]
+
+    @property
+    def activeQualityLayerHeight(self):  # noqa: N802
+        return self._env.global_stack.getProperty("layer_height", "value")
+
+    def setQualityGroup(self, group, no_dialog=False):  # noqa: N802
+        assert no_dialog, "must not show the keep/discard dialog"
+        self.set_quality_calls.append(group.quality_type)
+        self.activeQualityType = group.quality_type
+
+    def setQualityChangesGroup(self, group, no_dialog=False):  # noqa: N802
+        assert no_dialog
+
+    def setActiveMachine(self, stack_id):  # noqa: N802
+        for stack in self._env.machines:
+            if stack.getId() == stack_id:
+                self._env.global_stack = stack
+
+
+class IntentNode:
+    def __init__(self, category):
+        self.intent_category = category
+
+
+class QualityNode:
+    def __init__(self, quality_type, intents):
+        self.quality_type = quality_type
+        self.intents = {"%s_%s" % (quality_type, c): IntentNode(c) for c in intents}
+
+
+class ContainerTree:
+    _instance = None
+
+    def __init__(self):
+        self.groups = {
+            "draft": QualityGroup("Draft", "draft", 0.3),
+            "normal": QualityGroup("Normal", "normal", 0.2),
+            "fine": QualityGroup("Fine", "fine", 0.1),
+        }
+        qualities = {"q_draft": QualityNode("draft", ["engineering"]), "q_normal": QualityNode("normal", ["visual"]),
+                     "q_fine": QualityNode("fine", [])}
+        material = types.SimpleNamespace(qualities=qualities)
+        variant = types.SimpleNamespace(materials={"generic_pla": material})
+        self.machines = {"fake_printer": types.SimpleNamespace(variants={"0.4mm Nozzle": variant})}
+
+    @classmethod
+    def getInstance(cls):  # noqa: N802
+        if cls._instance is None:
+            cls._instance = ContainerTree()
+        return cls._instance
+
+    def getCurrentQualityGroups(self):  # noqa: N802
+        return dict(self.groups)
+
+    def getCurrentQualityChangesGroups(self):  # noqa: N802
+        return []
+
+
+def fetchLayerHeight(group):  # noqa: N802
+    return group.layer_height
+
+
+class IntentManager:
+    _instance = None
+
+    def __init__(self):
+        self.intentCategoryChanged = Signal()
+        self.intentCategoryChangedSignal = Signal()
+
+    @classmethod
+    def getInstance(cls):  # noqa: N802
+        if cls._instance is None:
+            cls._instance = IntentManager()
+        return cls._instance
+
+    @property
+    def currentIntentCategory(self):  # noqa: N802
+        return _ENV.app.machine_manager.activeIntentCategory
+
+    def getCurrentAvailableIntents(self):  # noqa: N802
+        return [("engineering", "draft"), ("visual", "normal")]
+
+    def getDefaultIntent(self):  # noqa: N802
+        return "empty_intent"
+
+
+class ContainerRegistry:
+    _instance = None
+
+    @classmethod
+    def getInstance(cls):  # noqa: N802
+        if cls._instance is None:
+            cls._instance = ContainerRegistry()
+        return cls._instance
+
+    def findContainerStacks(self, **kwargs):  # noqa: N802
+        return list(_ENV.machines)
+
+    def findContainers(self, **kwargs):  # noqa: N802
+        return [kwargs.get("id")]
+
+
+class ExtruderManager:
+    _instance = None
+    activeExtruderIndex = 0
+
+    @classmethod
+    def getInstance(cls):  # noqa: N802
+        if cls._instance is None:
+            cls._instance = ExtruderManager()
+        return cls._instance
+
+
+class BuildVolume:
+    def updateNodeBoundaryCheck(self):  # noqa: N802
+        stack = _ENV.global_stack
+        hw = stack.getProperty("machine_width", "value") / 2
+        hd = stack.getProperty("machine_depth", "value") / 2
+        h = stack.getProperty("machine_height", "value")
+        for node in DepthFirstIterator(_ENV.app.scene.getRoot()):
+            bbox = node.getBoundingBox()
+            if bbox is None:
+                continue
+            node._outside = (bbox.left < -hw - 1e-6 or bbox.right > hw + 1e-6 or bbox.back < -hd - 1e-6
+                             or bbox.front > hd + 1e-6 or bbox.top > h + 1e-6)
+
+
+class MeshFileHandler:
+    def getReaderForFile(self, path):  # noqa: N802
+        return object() if path.lower().endswith((".stl", ".obj", ".3mf")) else None
+
+    def getSupportedFileTypesRead(self):  # noqa: N802
+        return {"stl": "STL", "obj": "OBJ", "3mf": "3MF"}
+
+
+class Scene:
+    def __init__(self):
+        self._root = SceneNode("root", sliceable=False)
+
+    def getRoot(self):  # noqa: N802
+        return self._root
+
+
+class CuraApplication:
+    _instance = None
+
+    def __init__(self, env):
+        self._env = env
+        self.scene = Scene()
+        self.backend = Backend(env)
+        self.print_information = PrintInformation()
+        self.machine_manager = MachineManager(env)
+        self.preferences = Preferences()
+        self.fileCompleted = Signal()
+        self.build_volume = BuildVolume()
+        self._non_sliceable_extensions = [".gcode", ".g", ".gz", ".ufp"]
+        self.read_files = []
+        self.load_delay = 0.05
+
+    @classmethod
+    def getInstance(cls):  # noqa: N802
+        return cls._instance
+
+    def callLater(self, func, *args, **kwargs):  # noqa: N802
+        self._env.queue.put(lambda: func(*args, **kwargs))
+
+    def getVersion(self):  # noqa: N802
+        return "5.14.0"
+
+    def getBackend(self):  # noqa: N802
+        return self.backend
+
+    def getController(self):  # noqa: N802
+        return types.SimpleNamespace(getScene=lambda: self.scene)
+
+    def getMultiBuildPlateModel(self):  # noqa: N802
+        return types.SimpleNamespace(activeBuildPlate=0)
+
+    def getGlobalContainerStack(self):  # noqa: N802
+        return self._env.global_stack
+
+    def getMachineManager(self):  # noqa: N802
+        return self.machine_manager
+
+    def getPreferences(self):  # noqa: N802
+        return self.preferences
+
+    def getPrintInformation(self):  # noqa: N802
+        return self.print_information
+
+    def getMeshFileHandler(self):  # noqa: N802
+        return MeshFileHandler()
+
+    def getBuildVolume(self):  # noqa: N802
+        return self.build_volume
+
+    def getMainWindow(self):  # noqa: N802
+        return MainWindow()
+
+    def getContainerRegistry(self):  # noqa: N802
+        return ContainerRegistry.getInstance()
+
+    def readLocalFile(self, url, project_mode=None, add_to_recent_files=True):  # noqa: N802
+        assert threading.current_thread() is self._env.main_thread
+        assert project_mode == "open_as_model"
+        path = url.toLocalFile()
+        self.read_files.append(path)
+
+        def finish():
+            base = path.replace("\\", "/").rsplit("/", 1)[-1]
+            node = SceneNode(base, half_extents=(10, 5, 15), file_name=path, parent=self.scene.getRoot())
+            node.translate(Vector(0, 5, 0))  # resting on the plate
+            self.fileCompleted.emit(path)
+
+        threading.Timer(self.load_delay, lambda: self.callLater(finish)).start()
+
+    def deleteAll(self, only_selectable=True):  # noqa: N802
+        root = self.scene.getRoot()
+        for child in root.getChildren():
+            if child.callDecoration("isSliceable"):
+                root.removeChild(child)
+
+    def arrangeAll(self):  # noqa: N802
+        x = -80.0
+        for child in self.scene.getRoot().getChildren():
+            bbox = child.getBoundingBox()
+            child.translate(Vector(x - bbox.left, -bbox.bottom, -bbox.center.z))
+            x += bbox.width + 5
+
+
+# ---------------------------------------------------------------- install
+class Logger:
+    lines = []
+
+    @classmethod
+    def log(cls, level, message, *args):
+        cls.lines.append((level, message % args if args else message))
+
+    @classmethod
+    def logException(cls, level, message, *args):  # noqa: N802
+        cls.log(level, message, *args)
+
+
+class FakeCura:
+    def __init__(self):
+        self.queue = queue.Queue()
+        self.main_thread = threading.Thread(target=self._loop, name="fake-qt-main", daemon=True)
+        definition = DefinitionContainer("fake_printer", "Fake Printer")
+        self.global_stack = Stack("fake_printer_1", "My Fake Printer", definition)
+        self.global_stack.extruderList = [Stack("ext0", "Extruder 1", definition, self.global_stack, 0)]
+        other = Stack("other_printer_1", "Other Printer", DefinitionContainer("other", "Other"))
+        other.extruderList = [Stack("ext0b", "Extruder 1", other.definition, other, 0)]
+        self.machines = [self.global_stack, other]
+        self.app = CuraApplication(self)
+        CuraApplication._instance = self.app
+        self.main_thread.start()
+
+    def _loop(self):
+        while True:
+            func = self.queue.get()
+            if func is None:
+                return
+            func()
+
+    def is_main_thread(self):
+        return threading.current_thread() is self.main_thread
+
+    def stop(self):
+        self.queue.put(None)
+
+
+_ENV = None
+
+
+def _module(name, **attrs):
+    module = sys.modules.get(name)
+    if module is None:
+        module = types.ModuleType(name)
+        sys.modules[name] = module
+        if "." in name:
+            parent_name, child = name.rsplit(".", 1)
+            setattr(_module(parent_name), child, module)
+    for key, value in attrs.items():
+        setattr(module, key, value)
+    return module
+
+
+def install():
+    """Install the fake modules and create a fresh fake Cura. Returns the FakeCura."""
+    global _ENV
+    _module("PyQt6.QtCore", QUrl=QUrl, QBuffer=QBuffer,
+            QIODevice=types.SimpleNamespace(OpenModeFlag=types.SimpleNamespace(WriteOnly=2)),
+            Qt=types.SimpleNamespace(TransformationMode=types.SimpleNamespace(SmoothTransformation=1)))
+    _module("PyQt6.QtGui", QGuiApplication=types.SimpleNamespace(clipboard=lambda: None), QImage=QImage)
+    _module("UM.Backend.Backend", BackendState=BackendState)
+    _module("UM.Logger", Logger=Logger)
+    _module("UM.Math.Quaternion", Quaternion=Quaternion)
+    _module("UM.Math.Vector", Vector=Vector)
+    _module("UM.Mesh.MeshWriter", MeshWriter=types.SimpleNamespace(OutputMode=types.SimpleNamespace(TextMode=1)))
+    _module("UM.Operations.GroupedOperation", GroupedOperation=GroupedOperation)
+    _module("UM.Operations.RemoveSceneNodeOperation", RemoveSceneNodeOperation=RemoveSceneNodeOperation)
+    _module("UM.Operations.RotateOperation", RotateOperation=RotateOperation)
+    _module("UM.Operations.ScaleOperation", ScaleOperation=ScaleOperation)
+    _module("UM.Operations.TranslateOperation", TranslateOperation=TranslateOperation)
+    _module("UM.PluginRegistry", PluginRegistry=PluginRegistry)
+    _module("UM.Scene.Iterator.DepthFirstIterator", DepthFirstIterator=DepthFirstIterator)
+    _module("UM.Scene.Selection", Selection=Selection)
+    _module("UM.Settings.ContainerRegistry", ContainerRegistry=ContainerRegistry)
+    _module("cura.CuraApplication", CuraApplication=CuraApplication)
+    _module("cura.Machines.ContainerTree", ContainerTree=ContainerTree)
+    _module("cura.Machines.Models.MachineModelUtils", fetchLayerHeight=fetchLayerHeight)
+    _module("cura.Settings.ExtruderManager", ExtruderManager=ExtruderManager)
+    _module("cura.Settings.IntentManager", IntentManager=IntentManager)
+    _module("cura.Snapshot", Snapshot=Snapshot)
+
+    PluginRegistry._instance = None
+    ContainerTree._instance = None
+    IntentManager._instance = None
+    if _ENV is not None:
+        _ENV.stop()
+    _ENV = FakeCura()
+    return _ENV
