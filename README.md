@@ -3,8 +3,9 @@
 A plugin for [UltiMaker Cura](https://ultimaker.com/software/ultimaker-cura/) 5.x that runs a
 [Model Context Protocol](https://modelcontextprotocol.io/) server **inside the running Cura**. AI clients
 (Claude Code, Claude Desktop, VS Code, anything that speaks MCP) can then drive the live Cura window:
-load models, arrange and transform them, read and change settings, slice, read the estimate, export
-G-code and take a snapshot of the build plate.
+load models, arrange and transform them, read and change settings, materials and per-object
+overrides, slice, compare setting variants and orientations, inspect the layers, export G-code, add
+printers (including ones Cura doesn't know), and send, pause or cancel prints on a connected printer.
 
 - Standalone and in-process: no relay service and no headless CuraEngine wrapper.
 - Standard library only, so nothing needs installing into Cura's bundled Python.
@@ -52,8 +53,10 @@ your home folder).
 **Claude Code**
 
 ```powershell
-claude mcp add --transport http cura http://127.0.0.1:7789/mcp
+claude mcp add --scope user --transport http cura http://127.0.0.1:7789/mcp
 ```
+
+`--scope user` makes it available in every project; leave it out to add it to the current project only.
 
 **VS Code**, in `.vscode/mcp.json`:
 
@@ -82,34 +85,72 @@ loaded." The Node alternative is `npx mcp-remote http://127.0.0.1:7789/mcp`.
 
 ## Tools
 
+42 tools. Read-only ones are marked as such to clients; destructive ones (`clear_build_plate`,
+`delete_object`, `reset_settings`, `remove_printer`, `send_to_printer`, `cancel_print`) carry the
+destructive hint, and the ones that can't be undone require `confirm: true`.
+
+**Inspect**
+
 | Tool | What it does |
 | --- | --- |
-| `get_status` | Cura version, printer, build volume, extruders and materials, quality/intent, object count, slice state |
+| `get_status` | Cura version, printer, build volume, extruders and materials, quality/intent, effective layer height, object count, slice state |
 | `list_objects` | Objects with id, name, position, size, scale, extruder, outside-build-area flag |
 | `get_settings` | Settings by key (value, unit, type, enabled, user-changed); without keys, every user change |
 | `search_settings` | Find setting keys by keyword ("brim", "wall thickness") |
 | `list_quality_profiles` | Quality profiles with layer heights, available intents, custom profiles |
-| `list_printers` | Configured printers |
-| `get_print_estimate` | Print time (total and per feature) and material length/weight/cost |
-| `get_snapshot` | PNG of the models (isometric) or of the whole Cura window, optionally from a camera preset |
 | `list_materials` | Materials for an extruder's nozzle and filament diameter, plus the available nozzles |
 | `get_object_settings` | One object's mesh type, extruder, per-object overrides and attached support blockers |
-| `preview_layers` | Opens Cura's Preview at a given layer and camera preset and returns a PNG, layer count and layer height |
-| `get_printer_status` | Connected printers (e.g. OctoPrint): connection, temperatures, current job and progress |
+| `get_snapshot` | PNG of the models (isometric) or of the whole Cura window, optionally from a camera preset |
+
+**Build plate**
+
+| Tool | What it does |
+| --- | --- |
 | `load_model` | Load an STL/3MF/OBJ/... by absolute path and wait for it |
 | `clear_build_plate`, `delete_object` | Remove objects (or a support blocker) |
 | `move_object`, `rotate_object`, `scale_object` | Transform an object; each call is a single Ctrl+Z in Cura |
 | `arrange_all` | Cura's auto-arrange |
+| `undo`, `redo` | Cura's undo stack for build-plate changes (setting changes aren't on it) |
+
+**Settings**
+
+| Tool | What it does |
+| --- | --- |
 | `set_settings`, `reset_settings` | Change or revert settings, checked by type, options and Cura's own validator |
 | `set_quality_profile` | Switch quality type and intent, or a custom profile, without Cura's keep/discard dialog |
 | `set_material`, `set_nozzle` | Change an extruder's material or nozzle, without the keep/discard dialog |
 | `set_object_settings` | Per-object overrides, mesh type (infill/cutting/support mesh, blocker) and extruder |
 | `add_support_blocker` | Attach a box where Cura generates no support |
-| `undo`, `redo` | Cura's undo stack for build-plate changes |
-| `set_active_printer` | Switch printers |
+
+**Slice and optimise**
+
+| Tool | What it does |
+| --- | --- |
 | `slice` | Slice and wait; returns the estimate or the reason slicing failed |
+| `get_print_estimate` | Print time (total and per feature) and material length/weight/cost of the current slice |
+| `preview_layers` | Opens Cura's Preview at a given layer and camera preset and returns a PNG, layer count and layer height |
+| `compare_variants` | Slices up to 8 setting combinations and compares time, weight, length, cost and support time against the current settings |
+| `optimize_orientation` | Slices an object in 6 (or 10) orientations and rotates it to the best for least support, fastest, lowest height or least material |
 | `export_gcode` | Write the G-code (post-processing scripts applied) to a file or folder |
-| `send_to_printer` | **Starts a real print** on a connected printer, like Cura's "Print with OctoPrint" button |
+
+**Printers**
+
+| Tool | What it does |
+| --- | --- |
+| `list_printers`, `set_active_printer` | Configured printers; switch between them |
+| `search_printer_definitions` | Search the printer profiles that ship with Cura ("ender 3 v3", "prusa mk4") |
+| `add_printer` | Add a printer from a Cura profile, or a Custom FFF printer from its specs |
+| `get_machine_settings`, `set_machine_settings` | Read or change Machine Settings: build volume, heated bed, G-code flavor, start/end G-code, nozzle, filament diameter |
+| `remove_printer` | Delete a printer and its profiles (needs `confirm: true`) |
+
+**Printing** (see [Printing through OctoPrint](#printing-through-octoprint))
+
+| Tool | What it does |
+| --- | --- |
+| `get_printer_status` | Connected printers (e.g. OctoPrint): connection, temperatures, current job and progress, auto-print setting |
+| `send_to_printer` | **Sends the job to the printer, which normally starts printing right away** (needs `confirm: true`) |
+| `pause_print`, `resume_print` | Pause or resume the running job, like Cura's Monitor tab |
+| `cancel_print` | Abort the running job (needs `confirm: true`) |
 
 **Coordinates** are printer millimetres relative to the centre of the build plate: x right, y toward
 the back, z up. An object's position is its bounding-box centre in x/y and its bottom in z.
@@ -117,20 +158,50 @@ the back, z up. An object's position is its bounding-box centre in x/y and its b
 A typical session: *"Load C:\\models\\bracket.stl, rotate it 90° around x, use 0.2 mm layers with 15 %
 infill and a brim, slice it and tell me the print time, then export the G-code to my Desktop."*
 
+## Printers and optimisation
+
+**Adding a printer.** Ask for it by model: the client searches Cura's built-in profiles with
+`search_printer_definitions` and adds the match with `add_printer`. For a machine Cura doesn't know,
+give its specs and `add_printer` creates a Custom FFF printer, for example *"add my printer: 235 × 235 ×
+250 mm, heated bed, Marlin, 0.4 mm nozzle, 1.75 mm filament"*. Specs are Cura's Machine Settings fields
+(`machine_width`, `machine_depth`, `machine_height`, `machine_heated_bed`, `machine_center_is_zero`,
+`machine_gcode_flavor`, `machine_start_gcode`, `machine_end_gcode`, `machine_extruder_count`,
+`machine_nozzle_size`, `material_diameter`, nozzle offsets and extruder G-code). They're stored with
+the printer, exactly as the Machine Settings dialog stores them. If any spec is invalid, no printer is
+added. The new printer becomes the active one; `set_active_printer` switches back.
+
+**Comparing settings.** `compare_variants` slices the plate once per variant (each applied on top of
+your settings and removed again) and once with your current settings, and returns a table with time
+and material differences in percent: *"compare 0.28 mm draft against 4 walls with 40 % infill"*. Your
+settings are unchanged afterwards and Cura is left sliced with them.
+
+**Orientation.** `optimize_orientation` lays the object on each face (plus 45° tilts with
+`search: "extended"`), slices every candidate, and rotates the object to the winner for the chosen goal.
+For `least_support` with support turned off, support is switched on only for the comparison. The
+final rotation is a single Ctrl+Z in Cura; pass `apply: false` to only get the table.
+
+Both tools slice several times, so they take a minute or more on large models.
+
 ## Printing through OctoPrint
 
 If the [OctoPrint Connection](https://marketplace.ultimaker.com/app/cura/plugins/fieldOfView/OctoPrintPlugin)
 plugin is installed and the printer is linked to OctoPrint (Preferences → Printers → Connect OctoPrint),
-`get_printer_status` reports OctoPrint's connection, temperatures and job progress, and `send_to_printer`
-sends the sliced job. Other printer connections Cura supports (USB, UltiMaker network printers) appear
+`get_printer_status` reports OctoPrint's connection, temperatures and job progress, `send_to_printer`
+sends the sliced job, and `pause_print`, `resume_print` and `cancel_print` work like the buttons in
+Cura's Monitor tab. Other printer connections Cura supports (USB, UltiMaker network printers) appear
 the same way.
 
 - Everything goes through Cura's output devices, so the OctoPrint plugin handles the connection and the
   API key. The MCP server never reads or returns credentials.
-- `send_to_printer` starts a physical print. It refuses to run unless called with `confirm: true`, and its
-  description tells AI clients to ask you first. Whether the job starts printing or is only uploaded
-  follows the plugin's "start print job after uploading" option. If the plugin is set to show its upload
-  options dialog, the job waits for you to confirm it in Cura.
+- **`send_to_printer` normally starts a physical print.** The OctoPrint plugin's "start print job after
+  uploading" option is on by default, so the printer starts as soon as the upload finishes; with
+  "connect to printer automatically" it even connects an offline printer first. `get_printer_status`
+  shows both options (`starts_print_after_upload`, `connects_printer_automatically`), and the
+  `send_to_printer` result says `will_start_printing`. Untick the option in the Connect OctoPrint
+  dialog if you only want uploads.
+- `send_to_printer` and `cancel_print` refuse to run unless called with `confirm: true`, and their
+  descriptions tell AI clients to ask you first. If the plugin is set to show its upload options
+  dialog, the job waits for you to confirm it in Cura.
 - If OctoPrint is busy or the printer is offline, the tool reports the plugin's error; Cura's own message
   offers to queue the job instead.
 
@@ -179,4 +250,4 @@ python -m unittest discover -s tests -t .
 ```
 
 They cover both protocol eras, header validation, Origin/Host/token checks, every tool against a
-fake scene and backend, and the stdio bridge run as a subprocess.
+fake scene, backend, printer registry and OctoPrint device, and the stdio bridge run as a subprocess.
