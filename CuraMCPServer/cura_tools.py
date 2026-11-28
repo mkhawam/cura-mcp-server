@@ -7,12 +7,19 @@ blocking the main thread.
 """
 
 import base64
+import bisect
+import http.client
 import io
 import json
 import math
 import os
+import re
+import shutil
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 from PyQt6.QtCore import QBuffer, QIODevice, Qt, QUrl
 
@@ -49,7 +56,7 @@ from cura.Settings.SettingOverrideDecorator import SettingOverrideDecorator
 from cura.Snapshot import Snapshot
 
 from .mcp_protocol import ToolCallError
-from .tool_defs import SERVER_VERSION, TOOLS
+from .tool_defs import PRINT_DEFECTS, PRINT_OUTCOMES, SERVER_NAME, SERVER_VERSION, TOOLS
 
 STATE_NAMES = {1: "not_started", 2: "processing", 3: "done", 4: "error", 5: "disabled"}
 TERMINAL_STATES = (int(BackendState.Done), int(BackendState.Error), int(BackendState.Disabled))
@@ -84,6 +91,27 @@ ORIENTATIONS_BASIC = [
 ]
 ORIENTATIONS_EXTENDED = ORIENTATIONS_BASIC + [
     ("x +45", [("x", 45)]), ("x -45", [("x", -45)]), ("y +45", [("y", 45)]), ("y -45", [("y", -45)]),
+]
+
+# --- print monitoring
+# Cura's G-code marks each layer with ";LAYER:<n>" and ends it with ";TIME_ELAPSED:<s>"; features with ";TYPE:".
+LAYER_RE = re.compile(rb"^;LAYER:(-?\d+)", re.M)
+LAYER_Z_RE = re.compile(rb"^G[0-3] [^\n;]*?Z(-?\d+(?:\.\d*)?)", re.M)
+EXTRUSION_RE = re.compile(rb"^G[1-3] [^\n;]*?[XY]-?[\d.]+[^\n;]*?E\d", re.M)  # a move that lays down plastic
+TIME_ELAPSED_RE = re.compile(rb"^;TIME_ELAPSED:(\d+(?:\.\d*)?)", re.M)
+PRINT_TIME_RE = re.compile(rb"^;TIME:(\d+)", re.M)
+CONTENT_LENGTH_RE = re.compile(rb"content-length:\s*(\d+)", re.I)
+CAMERA_MAX_BYTES = 8 * 1024 * 1024
+LAYER_INDEX_CACHE = 3  # G-code files kept indexed (one per print sent recently)
+
+# Effective values recorded with each print, so later prints can be compared on what mattered.
+KEY_SETTINGS = [
+    "layer_height", "layer_height_0", "line_width", "wall_line_count", "top_layers", "bottom_layers",
+    "infill_sparse_density", "infill_pattern", "material_print_temperature", "material_print_temperature_layer_0",
+    "material_bed_temperature", "material_bed_temperature_layer_0", "material_flow", "speed_print",
+    "speed_wall_0", "speed_layer_0", "retraction_enable", "retraction_amount", "retraction_speed",
+    "retraction_hop_enabled", "cool_fan_enabled", "cool_fan_speed", "support_enable", "support_type",
+    "adhesion_type", "z_seam_type", "magic_spiralize",
 ]
 
 # Per-object mesh types (PerObjectSettingsTool.setMeshType); "normal" means none of them.
@@ -142,6 +170,116 @@ class _Raw:
 
     def __init__(self, result):
         self.result = result
+
+
+class _LayerIndex:
+    """Where each layer starts in a G-code file, so OctoPrint's file position can be turned into a layer."""
+
+    def __init__(self, data, job_name=None):
+        self.data = data
+        self.size = len(data)
+        self.job_name = job_name
+        self.starts, self.numbers, self.z, self.elapsed = [], [], [], []
+        for match in LAYER_RE.finditer(data):
+            self.starts.append(match.start())
+            self.numbers.append(int(match.group(1)))
+        # A layer's height is the Z in effect when it starts extruding. The first Z inside the layer can be a
+        # Z-hop, and the layer change can sit before the ";LAYER:" line, so follow every Z move in the file.
+        z_moves = [(m.start(), float(m.group(1))) for m in LAYER_Z_RE.finditer(data)]
+        z_positions = [pos for pos, _ in z_moves]
+        for i, start in enumerate(self.starts):
+            end = self.starts[i + 1] if i + 1 < len(self.starts) else self.size
+            extrusion = EXTRUSION_RE.search(data, start, end)
+            k = bisect.bisect_right(z_positions, extrusion.start() if extrusion else end) - 1
+            self.z.append(z_moves[k][1] if k >= 0 else None)
+            elapsed = TIME_ELAPSED_RE.search(data, start, end)
+            self.elapsed.append(float(elapsed.group(1)) if elapsed else None)
+        total = PRINT_TIME_RE.search(data, 0, min(self.size, 4096))
+        self.print_time = int(total.group(1)) if total else None
+
+    def locate(self, filepos):
+        """Layer, height and feature at a byte offset of the file."""
+        info = {"layer_count": len(self.starts)}
+        if not self.starts:
+            return info
+        filepos = max(0, min(int(filepos), self.size))
+        if filepos < self.starts[0]:
+            info.update(phase="start_gcode", layer=0, note="Heating, homing or priming before the first layer.")
+            return info
+        i = bisect.bisect_right(self.starts, filepos) - 1
+        info["layer"] = i + 1  # 1-based, like preview_layers
+        info["cura_layer_number"] = self.numbers[i]
+        if self.z[i] is not None:
+            info["z_mm"] = _r(self.z[i], 3)
+        # Cura writes ;TYPE: only when the feature changes, so it may carry over from an earlier layer.
+        feature = self.data.rfind(b";TYPE:", self.starts[0], filepos)
+        if feature >= 0:
+            end = self.data.find(b"\n", feature)
+            info["feature"] = self.data[feature + 6:end if end >= 0 else None].decode("ascii", "replace").strip()
+        info["phase"] = "printing"
+        if i == len(self.starts) - 1:
+            last = self.data.rfind(b";TIME_ELAPSED:", self.starts[i])
+            if 0 <= last < filepos:
+                info["phase"] = "end_gcode"
+                info.pop("feature", None)
+        before = self.elapsed[i - 1] if i > 0 else 0.0
+        if before is not None and self.print_time:
+            info["cura_estimate_pct"] = _r(100.0 * before / self.print_time, 1)
+        return info
+
+
+def _redact_url(url):
+    """A URL without any user:password part, for showing to clients."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return "(invalid URL)"
+    if parts.username is None and parts.password is None:
+        return url
+    host = parts.hostname or ""
+    if ":" in host:
+        host = "[%s]" % host
+    if parts.port:
+        host += ":%d" % parts.port
+    return urllib.parse.urlunsplit((parts.scheme, host, parts.path, parts.query, parts.fragment))
+
+
+def _snapshot_url(stream_url):
+    """The single-image URL that goes with an MJPEG stream URL (mjpg-streamer, camera-streamer), or None."""
+    parts = urllib.parse.urlsplit(stream_url)
+    if "action=stream" in parts.query:
+        return urllib.parse.urlunsplit(parts._replace(query=parts.query.replace("action=stream", "action=snapshot")))
+    if parts.path.endswith("/stream"):
+        return urllib.parse.urlunsplit(parts._replace(path=parts.path[:-len("stream")] + "snapshot"))
+    return None
+
+
+def _first_mjpeg_frame(stream):
+    """The first JPEG frame of a multipart MJPEG stream (mjpg-streamer, camera-streamer), or None."""
+    buffer = b""
+    read = getattr(stream, "read1", None) or stream.read
+    while len(buffer) < CAMERA_MAX_BYTES:
+        chunk = read(65536)
+        if not chunk:
+            return None
+        buffer += chunk
+        start = buffer.find(b"\xff\xd8")
+        if start < 0:
+            continue
+        lengths = CONTENT_LENGTH_RE.findall(buffer[:start])
+        if lengths:  # the part header says how long the frame is
+            end = start + int(lengths[-1])
+            if len(buffer) >= end:
+                return buffer[start:end]
+            continue
+        end = buffer.find(b"\xff\xd9", start + 2)
+        if end >= 0:
+            return buffer[start:end + 2]
+    return None
+
+
+def _now_iso():
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
 
 
 def _r(value, digits=2):
@@ -212,6 +350,11 @@ class CuraTools:
         self._file_events = []  # [(seq, normalised path)]
         self._hooked_backend = None
         self._hooked_files = False
+
+        self._index_lock = threading.Lock()
+        self._layer_indexes = []  # recent _LayerIndex objects, newest last
+        self._index_checked_seq = None  # backend state sequence when the current slice was last indexed
+        self._history_lock = threading.Lock()
 
     # =========================================================== entry point
     def call(self, name, arguments):
@@ -1818,6 +1961,24 @@ class CuraTools:
         if args.get("confirm") is not True:
             raise ToolCallError("send_to_printer starts a real print. Ask the user to confirm, then call it again "
                                 "with confirm=true.")
+        context = self._main.run(self._print_context)
+        result = self._send_to_printer(args)
+        # Journal the print and index its layers. The G-code is read after the send because the device's
+        # writeStarted signal is what runs Cura's post-processing scripts on it.
+        try:
+            text = self._main.run(self._write_gcode_text, timeout=120)
+            index = self._remember_layer_index(text.encode("utf-8"), result.get("job_name"))
+            entry = self._history_add(context, source="send_to_printer", job_name=result.get("job_name"),
+                                      file_size_bytes=index.size, device=result.get("device"))
+            result["history_id"] = entry["id"]
+            result["history_note"] = ("Recorded as print #%d. When it's done, ask the user how it turned out and "
+                                      "record that with log_print(id=%d, ...)." % (entry["id"], entry["id"]))
+        except Exception as exc:  # the print was sent; don't turn a journaling problem into a failure
+            Logger.logException("w", "MCP: could not record the print in the history")
+            result["history_note"] = "The print was sent but couldn't be recorded in the history: %s" % exc
+        return result
+
+    def _send_to_printer(self, args):
         wanted = args.get("device")
         timeout = float(args.get("timeout_s", 120))
 
@@ -2658,6 +2819,29 @@ class CuraTools:
                 time.sleep(1.0)
         raise ToolCallError(str(last) if last else "Slicing did not finish within %.0f s." % timeout)
 
+    def _write_gcode_text(self):
+        """The G-code as Cura's writer produces it for a file or a printer upload (main thread)."""
+        registry = PluginRegistry.getInstance()
+        stream = io.StringIO()
+        writer = None
+        try:
+            writer = registry.getPluginObject("GCodeWriter")
+        except Exception:
+            Logger.logException("w", "MCP: GCodeWriter plugin not available, using raw gcode_dict")
+        if writer is not None:
+            if not writer.write(stream, [], MeshWriter.OutputMode.TextMode):
+                info = writer.getInformation() if hasattr(writer, "getInformation") else ""
+                raise ToolCallError("Cura's G-code writer failed: %s" % (info or "no G-code available"))
+        else:
+            app = self._app()
+            scene = app.getController().getScene()
+            plate = app.getMultiBuildPlateModel().activeBuildPlate
+            gcode = getattr(scene, "gcode_dict", {}).get(plate)
+            if not gcode:
+                raise ToolCallError("No G-code available. Slice first.")
+            stream.write("".join(gcode))
+        return stream.getvalue()
+
     def _tool_export_gcode(self, args):
         path = args.get("path")
         if not isinstance(path, str) or not path.strip():
@@ -2684,26 +2868,8 @@ class CuraTools:
                     scripts = len(getattr(plugin, "_script_list", []) or [])
                     if scripts:
                         plugin.execute(None)
-            stream = io.StringIO()
-            writer = None
-            try:
-                writer = registry.getPluginObject("GCodeWriter")
-            except Exception:
-                Logger.logException("w", "MCP: GCodeWriter plugin not available, using raw gcode_dict")
-            if writer is not None:
-                if not writer.write(stream, [], MeshWriter.OutputMode.TextMode):
-                    info = writer.getInformation() if hasattr(writer, "getInformation") else ""
-                    raise ToolCallError("Cura's G-code writer failed: %s" % (info or "no G-code available"))
-            else:
-                app = self._app()
-                scene = app.getController().getScene()
-                plate = app.getMultiBuildPlateModel().activeBuildPlate
-                gcode = getattr(scene, "gcode_dict", {}).get(plate)
-                if not gcode:
-                    raise ToolCallError("No G-code available. Slice first.")
-                stream.write("".join(gcode))
             info = self._app().getPrintInformation()
-            return stream.getvalue(), info.jobName, int(info.currentPrintTime), scripts
+            return self._write_gcode_text(), info.jobName, int(info.currentPrintTime), scripts
 
         gcode, job_name, seconds, scripts = self._main.run(produce, timeout=120)
 
@@ -2833,3 +2999,580 @@ class CuraTools:
             ],
             "isError": False,
         })
+
+    # ======================================================= print monitoring
+    # Requests to OctoPrint go through the OctoPrint plugin's own connection (device.get), which adds the API
+    # key itself; the key is never read here. Camera images come from the webcam URL the plugin shows in
+    # Cura's Monitor tab.
+
+    def _pick_device(self, wanted):
+        devices = self._printer_devices()
+        if wanted:
+            matches = [d for d in devices if d.getId() == wanted]
+            if not matches:
+                raise ToolCallError("No printer device %r. Available: %s" % (
+                    wanted, ", ".join(d.getId() for d in devices) or "none"))
+            return matches[0]
+        if not devices:
+            raise ToolCallError("Cura has no printer connection for the active printer (see get_printer_status).")
+        busy = [d for d in devices if d.activePrinter is not None and d.activePrinter.activePrintJob is not None]
+        return (busy or [d for d in devices if self._is_octoprint(d)] or devices)[0]
+
+    def _octoprint_api(self, device_id, target, timeout):
+        """GET an OctoPrint API endpoint through the OctoPrint plugin's connection; returns the parsed JSON."""
+        from PyQt6.QtNetwork import QNetworkReply, QNetworkRequest
+
+        box = {}
+
+        def on_finished(reply):  # main thread
+            try:
+                status = reply.attribute(QNetworkRequest.Attribute.HttpStatusCodeAttribute)
+                box["status"] = int(status) if status is not None else 0
+                if reply.error() != QNetworkReply.NetworkError.NoError:
+                    box["error"] = reply.errorString()
+                box["body"] = bytes(reply.readAll())
+            except Exception as exc:
+                box["error"] = str(exc)
+            with self._cond:
+                box["done"] = True
+                self._cond.notify_all()
+
+        def start():
+            device = next((d for d in self._printer_devices() if d.getId() == device_id), None)
+            if device is None or not callable(getattr(device, "get", None)):
+                raise ToolCallError("%s can't be queried." % device_id)
+            # The device files completion callbacks by URL, so a request for plain "job" would replace the
+            # plugin's own polling callback. A query string of our own keeps the two apart.
+            device.get(target + ("&" if "?" in target else "?") + "source=cura-mcp", on_finished)
+
+        self._main.run(start)
+        if not self._wait_for(lambda: box.get("done"), timeout):
+            raise ToolCallError("OctoPrint didn't answer within %.0f s." % timeout)
+        if box.get("status") != 200:
+            raise ToolCallError("OctoPrint answered %s%s." % (
+                "HTTP %s" % box.get("status") if box.get("status") else "with an error",
+                ": %s" % box["error"] if box.get("error") else ""))
+        try:
+            return json.loads(box.get("body", b"").decode("utf-8"))
+        except ValueError:
+            raise ToolCallError("OctoPrint sent a response that isn't JSON.")
+
+    # ---------------------------------------------------------- layer tracking
+    def _remember_layer_index(self, data, job_name):
+        index = _LayerIndex(data, job_name)
+        with self._index_lock:
+            kept = [i for i in self._layer_indexes if i.size != index.size]
+            self._layer_indexes = kept[-(LAYER_INDEX_CACHE - 1):] + [index]
+        return index
+
+    def _gcode_signature(self):
+        """Changes whenever Cura's G-code does: a new slice, or post-processing applied in place (main thread)."""
+        app = self._app()
+        gcode = getattr(app.getController().getScene(), "gcode_dict", {}).get(
+            app.getMultiBuildPlateModel().activeBuildPlate) or []
+        with self._cond:
+            seq = self._state_seq
+        return seq, len(gcode), len(gcode[0]) if gcode else 0, id(gcode)
+
+    def _layer_index_for(self, size):
+        """The layer index of a G-code file of this size: one sent from here, or Cura's current slice."""
+        with self._index_lock:
+            for index in reversed(self._layer_indexes):
+                if index.size == size:
+                    return index
+
+        def current():
+            self._ensure_hooks()
+            if self._backend_state() != int(BackendState.Done):
+                return None, None
+            signature = self._gcode_signature()
+            if signature == self._index_checked_seq:
+                return None, signature  # already indexed this G-code and it didn't match
+            return self._write_gcode_text(), signature
+
+        text, signature = self._main.run(current, timeout=120)
+        if text is None:
+            return None
+        self._index_checked_seq = signature
+        data = text.encode("utf-8")
+        if len(data) != size:
+            return None
+        return self._remember_layer_index(data, None)
+
+    def _print_progress(self, wanted, timeout=10.0):
+        def find():
+            self._ensure_hooks()
+            device = self._pick_device(wanted)
+            return device.getId(), self._is_octoprint(device), self._describe_device(device)
+
+        device_id, octoprint, info = self._main.run(find)
+        printers = info.get("printers") or []
+        printer = printers[0] if printers else {}
+        result = {"device": device_id, "connection": info.get("connection"), "printer_state": printer.get("state")}
+        for key in ("bed_c", "hotends_c", "job"):
+            if printer.get(key):
+                result[key] = printer[key]
+        if not octoprint:
+            result["note"] = "Layer tracking needs an OctoPrint connection."
+            return result
+        try:
+            data = self._octoprint_api(device_id, "job", timeout)
+        except ToolCallError as exc:
+            result["note"] = "Couldn't read the job from OctoPrint: %s" % exc
+            return result
+
+        file_info = (data.get("job") or {}).get("file") or {}
+        progress = data.get("progress") or {}
+        octo = {"state": data.get("state"), "file": file_info.get("name")}
+        if file_info.get("size") is not None:
+            octo["file_size_bytes"] = file_info["size"]
+        completion = progress.get("completion")
+        if completion is not None:
+            octo["completion_pct"] = _r(completion, 1)
+        for key, name in (("printTime", "print_time_s"), ("printTimeLeft", "print_time_left_s")):
+            if progress.get(key) is not None:
+                octo[name] = int(progress[key])
+                octo[name[:-2]] = _format_duration(progress[key])
+        if progress.get("printTimeLeftOrigin"):
+            octo["time_left_estimate"] = progress["printTimeLeftOrigin"]
+        result["octoprint"] = octo
+
+        size, filepos = file_info.get("size"), progress.get("filepos")
+        if size and filepos is not None:
+            index = self._layer_index_for(int(size))
+            if index is not None:
+                layer = index.locate(filepos)
+                layer["source"] = "the printing file matches G-code sliced in this Cura"
+                result["layer"] = layer
+            else:
+                result["layer_note"] = ("The file being printed wasn't sliced in this Cura session (or the plate was "
+                                        "re-sliced since), so its layer can't be worked out.")
+
+        entry = self._history_find(size) if size else None
+        if entry is not None:
+            result["history_id"] = entry["id"]
+            result["history_outcome"] = entry.get("outcome")
+            state = (data.get("state") or "").lower()
+            if entry.get("outcome") == "sent" and completion is not None and completion >= 100 \
+                    and not state.startswith(("printing", "paused", "pausing", "finishing")):
+                result["next_step"] = ("This print has finished. Ask the user how it turned out and record it with "
+                                       "log_print(id=%d, ...)." % entry["id"])
+        return result
+
+    def _tool_get_print_progress(self, args):
+        return self._print_progress(args.get("device"), float(args.get("timeout_s", 10)))
+
+    # ------------------------------------------------------------------ camera
+    @staticmethod
+    def _webcams(device):
+        model = getattr(device, "webcamsModel", None)
+        items = getattr(model, "items", None) if model is not None else None
+        if callable(items):
+            items = items()
+        return [dict(item) for item in (items or []) if item.get("stream_url")]
+
+    @staticmethod
+    def _camera_name(camera):
+        name = camera.get("name") or "_default"
+        return "default" if name == "_default" else name
+
+    def _find_camera(self, wanted, camera):
+        """(device id, camera dict, all camera names) on the main thread."""
+        devices = [d for d in self._printer_devices() if not wanted or d.getId() == wanted]
+        if wanted and not devices:
+            raise ToolCallError("No printer device %r." % wanted)
+        cameras = [(d, c) for d in devices for c in self._webcams(d)]
+        if not cameras:
+            raise ToolCallError("No camera is set up%s. Cura gets cameras from OctoPrint's webcam settings (they "
+                                "show in Cura's Monitor tab)." % (" for %s" % wanted if wanted else ""))
+        names = [self._camera_name(c) for _, c in cameras]
+        if camera is None:
+            chosen = cameras[0]
+        elif isinstance(camera, int) and not isinstance(camera, bool):
+            if not 0 <= camera < len(cameras):
+                raise ToolCallError("camera must be 0..%d" % (len(cameras) - 1))
+            chosen = cameras[camera]
+        else:
+            matches = [pair for pair, name in zip(cameras, names) if name.lower() == str(camera).strip().lower()]
+            if not matches:
+                raise ToolCallError("No camera %r. Cameras: %s" % (camera, ", ".join(names)))
+            chosen = matches[0]
+        return chosen[0].getId(), dict(chosen[1]), names
+
+    def _fetch_camera_image(self, stream_url, timeout):
+        """JPEG/PNG bytes from a webcam: its snapshot URL if it has one, else the first frame of the stream."""
+        headers = {"User-Agent": "%s/%s" % (SERVER_NAME, SERVER_VERSION)}
+        auth = None
+        parts = urllib.parse.urlsplit(stream_url)
+        if parts.username is not None:
+            # The plugin puts OctoPrint's HTTP basic-auth login into the URL when one is configured. Send it the
+            # way the plugin's camera view does (never to a redirect target), and never show it.
+            login = "%s:%s" % (urllib.parse.unquote(parts.username), urllib.parse.unquote(parts.password or ""))
+            auth = "Basic " + base64.b64encode(login.encode("utf-8")).decode("ascii")
+            stream_url = _redact_url(stream_url)
+        candidates = [url for url in (_snapshot_url(stream_url), stream_url) if url]
+        errors = []
+        for url in candidates:
+            request = urllib.request.Request(url, headers=headers)
+            if auth:
+                request.add_unredirected_header("Authorization", auth)
+            try:
+                data = self._read_camera(request, timeout)
+            except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
+                errors.append("%s: %s" % (url, getattr(exc, "reason", None) or exc))
+                continue
+            if data:
+                return data, url
+            errors.append("%s: no image in the response" % url)
+        raise ToolCallError("Couldn't get an image from the camera. %s" % "; ".join(errors))
+
+    @staticmethod
+    def _read_camera(request, timeout):
+        # Cameras sit on the local network: go there directly, not through a system proxy.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(request, timeout=timeout) as response:
+            content_type = (response.headers.get("Content-Type") or "").lower()
+            if content_type.startswith("multipart/"):
+                return _first_mjpeg_frame(response)
+            data = response.read(CAMERA_MAX_BYTES + 1)
+        if len(data) > CAMERA_MAX_BYTES:
+            raise ValueError("the image is larger than 8 MB")
+        return data if data.startswith((b"\xff\xd8", b"\x89PNG")) else None
+
+    @staticmethod
+    def _prepare_image(data, rotation=0, mirror=False, max_size=1280):
+        """Turn the image like Cura's Monitor tab shows it and fit it in max_size; returns (bytes, mime, w, h)."""
+        from PyQt6.QtGui import QImage, QTransform
+
+        mime = "image/png" if data.startswith(b"\x89PNG") else "image/jpeg"
+        image = QImage.fromData(data)
+        if image is None or image.isNull():
+            return data, mime, None, None
+        changed = False
+        if mirror:
+            image = image.mirrored(False, True)  # NetworkMJPGImage paints QImage.mirrored(), a vertical flip
+            changed = True
+        if rotation % 360:
+            image = image.transformed(QTransform().rotate(rotation))
+            changed = True
+        if max(image.width(), image.height()) > max_size:
+            image = image.scaled(max_size, max_size, Qt.AspectRatioMode.KeepAspectRatio,
+                                 Qt.TransformationMode.SmoothTransformation)
+            changed = True
+        if not changed:
+            return data, mime, image.width(), image.height()
+        buffer = QBuffer()
+        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+        image.save(buffer, "JPG", 85)
+        encoded = bytes(buffer.data())
+        buffer.close()
+        return encoded, "image/jpeg", image.width(), image.height()
+
+    def _grab_camera(self, wanted, camera, max_size, timeout):
+        device_id, cam, names = self._main.run(lambda: self._find_camera(wanted, camera))
+        data, url = self._fetch_camera_image(cam["stream_url"], timeout)
+        rotation, mirror = int(cam.get("rotation") or 0), bool(cam.get("mirror"))
+        image, mime, width, height = self._prepare_image(data, rotation, mirror, max_size)
+        info = {"device": device_id, "camera": self._camera_name(cam), "captured_at": _now_iso(),
+                "source": _redact_url(url)}
+        if len(names) > 1:
+            info["cameras"] = names
+        if width:
+            info["width"], info["height"] = width, height
+        if rotation % 360 or mirror:
+            info["orientation"] = "turned as in Cura's Monitor tab (rotation %d, mirrored %s)" % (rotation, mirror)
+        return image, mime, info
+
+    def _tool_get_webcam_snapshot(self, args):
+        max_size = max(160, min(4096, int(args.get("max_size", 1280))))
+        timeout = float(args.get("timeout_s", 15))
+        image, mime, info = self._grab_camera(args.get("device"), args.get("camera"), max_size, timeout)
+        if args.get("include_status", True):
+            try:
+                info["print"] = self._print_progress(info["device"], timeout=min(timeout, 8.0))
+            except ToolCallError as exc:
+                info["print"] = {"note": str(exc)}
+        return _Raw({
+            "content": [
+                {"type": "text", "text": json.dumps(info, indent=2, ensure_ascii=False, default=_json_default)},
+                {"type": "image", "data": base64.b64encode(image).decode("ascii"), "mimeType": mime},
+            ],
+            "isError": False,
+        })
+
+    # ------------------------------------------------------------ print history
+    @staticmethod
+    def _history_dir():
+        override = os.environ.get("CURA_MCP_HISTORY_DIR")
+        if override:
+            return override
+        from UM.Resources import Resources
+        # Next to Cura's per-version folders (e.g. %APPDATA%\cura), so the history survives Cura upgrades.
+        return os.path.join(os.path.dirname(os.path.normpath(Resources.getDataStoragePath())), "mcp_print_history")
+
+    def _history_path(self):
+        return os.path.join(self._history_dir(), "history.json")
+
+    def _history_load(self):
+        path = self._history_path()
+        if not os.path.exists(path):
+            return {"version": 1, "prints": []}
+        try:
+            with open(path, encoding="utf-8") as handle:
+                doc = json.load(handle)
+        except (OSError, ValueError) as exc:
+            raise ToolCallError("Can't read the print history %s: %s" % (path, exc))
+        if not isinstance(doc, dict) or not isinstance(doc.get("prints"), list):
+            raise ToolCallError("%s isn't a print history file." % path)
+        return doc
+
+    def _history_save(self, doc):
+        os.makedirs(self._history_dir(), exist_ok=True)
+        path = self._history_path()
+        temp = path + ".tmp"
+        with open(temp, "w", encoding="utf-8") as handle:
+            json.dump(doc, handle, indent=1, ensure_ascii=False, default=_json_default)
+        os.replace(temp, path)
+
+    def _history_find(self, size):
+        try:
+            with self._history_lock:
+                prints = self._history_load()["prints"]
+        except ToolCallError:
+            return None
+        for entry in reversed(prints):
+            if entry.get("file_size_bytes") == size:
+                return entry
+        return None
+
+    def _print_context(self):
+        """What is being printed and how: printer, materials, quality, key settings, changes (main thread)."""
+        app = self._app()
+        stack = self._global_stack()
+        machine_manager = app.getMachineManager()
+        extruders = [e for e in stack.extruderList if e.isEnabled] or list(stack.extruderList)
+        quality = {"quality_type": machine_manager.activeQualityType, "intent": machine_manager.activeIntentCategory}
+        if stack.qualityChanges.getId() != "empty_quality_changes":
+            quality["custom_profile"] = stack.qualityChanges.getName()
+        main = extruders[0] if extruders else stack
+        settings = {}
+        for key in KEY_SETTINGS:
+            try:
+                value = main.getProperty(key, "value")
+            except Exception:
+                value = None
+            if value is not None:
+                settings[key] = value
+        changes = {}
+        for label, container_stack in [("global", stack)] + [
+                ("extruder_%d" % i, e) for i, e in enumerate(stack.extruderList)]:
+            keys = sorted(container_stack.userChanges.getAllKeys())
+            if keys:
+                changes[label] = {key: container_stack.getProperty(key, "value") for key in keys}
+        context = {
+            "printer": {"name": stack.getName(), "definition": stack.definition.getId()},
+            "extruders": [self._describe_extruder(e) for e in extruders],
+            "quality": quality,
+            "settings": settings,
+            "user_changes": changes,
+            "objects": [{"name": d["name"], "size_mm": d.get("size")}
+                        for d in (self._describe(n, brief=True) for n in self._top_level_nodes())],
+        }
+        if self._backend_state() == int(BackendState.Done):
+            info = app.getPrintInformation()
+            context["estimate"] = {
+                "print_time_s": int(info.currentPrintTime),
+                "print_time": _format_duration(int(info.currentPrintTime)),
+                "weight_g": _r(sum(float(w) for w in (info.materialWeights or [])), 1),
+            }
+        return context
+
+    def _history_add(self, context, source, **fields):
+        with self._history_lock:
+            doc = self._history_load()
+            entry = {"id": max([p.get("id", 0) for p in doc["prints"]] + [0]) + 1, "created": _now_iso(),
+                     "source": source, "outcome": "sent"}
+            entry.update(fields)
+            entry.update(context)
+            doc["prints"].append(entry)
+            self._history_save(doc)
+        return entry
+
+    @staticmethod
+    def _history_row(entry):
+        """Short form of a history entry for listings."""
+        row = {key: entry.get(key) for key in ("id", "created", "job_name", "outcome", "rating", "defects", "notes",
+                                               "lessons") if entry.get(key) not in (None, [], "")}
+        row["printer"] = (entry.get("printer") or {}).get("name")
+        row["materials"] = ["%s %s" % (e.get("material_brand") or "", e.get("material") or "")
+                            for e in entry.get("extruders") or []]
+        row["materials"] = [m.strip() for m in row["materials"]]
+        nozzles = [e.get("nozzle") for e in entry.get("extruders") or [] if e.get("nozzle")]
+        if nozzles:
+            row["nozzles"] = nozzles
+        quality = entry.get("quality") or {}
+        row["quality"] = quality.get("custom_profile") or quality.get("quality_type")
+        if entry.get("user_changes"):
+            row["user_changes"] = entry["user_changes"]
+        estimate = entry.get("estimate") or {}
+        if estimate.get("print_time"):
+            row["estimated_time"] = estimate["print_time"]
+        if entry.get("photos"):
+            row["photos"] = len(entry["photos"])
+        return row
+
+    def _tool_log_print(self, args):
+        entry_id = args.get("id")
+        outcome = args.get("outcome")
+        if outcome is not None and outcome not in PRINT_OUTCOMES[1:]:
+            raise ToolCallError("outcome must be one of %s" % ", ".join(PRINT_OUTCOMES[1:]))
+        if entry_id is None and outcome is None:
+            raise ToolCallError("Give the outcome of the print (or the id of a recorded print to update).")
+        rating = args.get("rating")
+        if rating is not None and (isinstance(rating, bool) or not isinstance(rating, int) or not 1 <= rating <= 5):
+            raise ToolCallError("rating must be a whole number from 1 to 5")
+        defects = args.get("defects")
+        if defects is not None:
+            if not isinstance(defects, list) or any(d not in PRINT_DEFECTS for d in defects):
+                raise ToolCallError("defects must be a list of: %s" % ", ".join(PRINT_DEFECTS))
+        texts = {}
+        for key in ("notes", "lesson", "job_name"):
+            value = args.get(key)
+            if value is not None:
+                if not isinstance(value, str) or not value.strip():
+                    raise ToolCallError("%s must be a non-empty string" % key)
+                texts[key] = value.strip()
+        photos = args.get("photos") or []
+        for path in photos:
+            if not isinstance(path, str) or not os.path.isabs(path) or not os.path.isfile(path):
+                raise ToolCallError("Photo not found (give absolute paths): %s" % path)
+            if not path.lower().endswith((".jpg", ".jpeg", ".png", ".webp", ".heic")):
+                raise ToolCallError("Photos must be JPEG, PNG, WebP or HEIC files: %s" % path)
+
+        warnings = []
+        camera = None
+        if args.get("attach_webcam_snapshot"):
+            try:
+                image, mime, info = self._grab_camera(args.get("device"), None, 1920, 15.0)
+                camera = (image, ".png" if mime == "image/png" else ".jpg")
+            except ToolCallError as exc:
+                warnings.append("No webcam photo: %s" % exc)
+        context = self._main.run(self._print_context) if entry_id is None else None
+
+        with self._history_lock:
+            doc = self._history_load()
+            if entry_id is None:
+                entry = {"id": max([p.get("id", 0) for p in doc["prints"]] + [0]) + 1, "created": _now_iso(),
+                         "source": "log_print",
+                         "note": "Printer, material and settings are as Cura had them when this was logged."}
+                entry.update(context)
+                doc["prints"].append(entry)
+            else:
+                entry = next((p for p in doc["prints"] if p.get("id") == entry_id), None)
+                if entry is None:
+                    raise ToolCallError("No recorded print #%s. get_print_history lists them." % entry_id)
+            if outcome is not None:
+                entry["outcome"] = outcome
+            if rating is not None:
+                entry["rating"] = rating
+            if defects is not None:
+                entry["defects"] = defects
+            if "job_name" in texts:
+                entry["job_name"] = texts["job_name"]
+            for key, field in (("notes", "notes"), ("lesson", "lessons")):
+                if key in texts:
+                    existing = entry.get(field) or []
+                    if isinstance(existing, str):
+                        existing = [existing]
+                    if texts[key] not in existing:
+                        existing.append(texts[key])
+                    entry[field] = existing
+            folder = os.path.join(self._history_dir(), "photos")
+            stored = entry.setdefault("photos", [])
+            sources = [(None, path) for path in photos] + ([camera] if camera else [])
+            if sources:
+                os.makedirs(folder, exist_ok=True)
+            for item in sources:
+                name = "print-%d-%d" % (entry["id"], len(stored) + 1)
+                if item[0] is None:
+                    name += os.path.splitext(item[1])[1].lower()
+                    shutil.copyfile(item[1], os.path.join(folder, name))
+                else:
+                    name += item[1]
+                    with open(os.path.join(folder, name), "wb") as handle:
+                        handle.write(item[0])
+                stored.append("photos/" + name)
+            if not stored:
+                entry.pop("photos", None)
+            entry["updated"] = _now_iso()
+            self._history_save(doc)
+
+        result = {"recorded": self._history_row(entry), "history_file": self._history_path()}
+        if warnings:
+            result["warnings"] = warnings
+        return result
+
+    def _tool_get_print_history(self, args):
+        entry_id = args.get("id")
+        with self._history_lock:
+            prints = self._history_load()["prints"]
+        if entry_id is not None:
+            entry = next((p for p in prints if p.get("id") == entry_id), None)
+            if entry is None:
+                raise ToolCallError("No recorded print #%s." % entry_id)
+            if not args.get("include_photos") or not entry.get("photos"):
+                return dict(entry, history_file=self._history_path())
+            content = [{"type": "text", "text": json.dumps(entry, indent=2, ensure_ascii=False,
+                                                            default=_json_default)}]
+            for relative in entry["photos"][-4:]:
+                path = os.path.join(self._history_dir(), relative)
+                try:
+                    with open(path, "rb") as handle:
+                        data = handle.read()
+                except OSError:
+                    continue
+                if not data.startswith((b"\xff\xd8", b"\x89PNG")):
+                    continue  # WebP/HEIC are kept on disk but not sent as images
+                image, mime, _, _ = self._prepare_image(data, max_size=1024)
+                content.append({"type": "image", "data": base64.b64encode(image).decode("ascii"), "mimeType": mime})
+            return _Raw({"content": content, "isError": False})
+
+        def matches(entry):
+            if args.get("outcome") and entry.get("outcome") != args["outcome"]:
+                return False
+            if args.get("defect") and args["defect"] not in (entry.get("defects") or []):
+                return False
+            if args.get("printer") and args["printer"].lower() not in (
+                    (entry.get("printer") or {}).get("name") or "").lower():
+                return False
+            if args.get("material"):
+                wanted = args["material"].lower()
+                text = " ".join("%s %s %s" % (e.get("material_brand"), e.get("material"), e.get("material_type"))
+                                for e in entry.get("extruders") or []).lower()
+                if wanted not in text:
+                    return False
+            if args.get("query"):
+                wanted = args["query"].lower()
+                text = " ".join([entry.get("job_name") or ""] + list(entry.get("notes") or [])
+                                + list(entry.get("lessons") or [])
+                                + [o.get("name") or "" for o in entry.get("objects") or []]).lower()
+                if wanted not in text:
+                    return False
+            return True
+
+        selected = [entry for entry in prints if matches(entry)]
+        limit = max(1, min(100, int(args.get("limit", 20))))
+        outcomes, defects = {}, {}
+        for entry in selected:
+            outcomes[entry.get("outcome") or "unknown"] = outcomes.get(entry.get("outcome") or "unknown", 0) + 1
+            for defect in entry.get("defects") or []:
+                defects[defect] = defects.get(defect, 0) + 1
+        return {
+            "history_file": self._history_path(),
+            "summary": {
+                "prints": len(selected),
+                "by_outcome": outcomes,
+                "defects": dict(sorted(defects.items(), key=lambda item: -item[1])),
+            },
+            "prints": [self._history_row(entry) for entry in reversed(selected)][:limit],
+        }

@@ -8,9 +8,13 @@ changes on a timer.
 
 import contextlib
 import enum
+import io
+import json
 import math
+import os
 import queue
 import sys
+import tempfile
 import threading
 import types
 import zlib
@@ -809,10 +813,20 @@ class Backend:
             info.materialCosts = [0.09]
             info.materialNames = ["PLA"]
             scene = env.app.scene
-            scene.gcode_dict = {0: [";FLAVOR:Marlin\n;TIME:3725\n", "G28\n", "G1 X10 Y10\n", "M84\n"]}
+            scene.gcode_dict = {0: fake_gcode(layers=3)}
             self.setState(BackendState.Done)
 
         threading.Timer(self.slice_delay, lambda: env.app.callLater(processing)).start()
+
+
+def fake_gcode(layers=3):
+    """G-code chunks shaped like CuraEngine's: header, start G-code, one chunk per layer, end G-code."""
+    chunks = [";FLAVOR:Marlin\n;TIME:3725\n;LAYER_COUNT:%d\n" % layers, "M140 S60\nG28\nG92 E0\n"]
+    for i in range(layers):
+        chunks.append(";LAYER:%d\n;TYPE:WALL-OUTER\nG0 F6000 X10 Y10 Z%.1f\nG1 X20 Y10 E1.5\n"
+                      ";TYPE:FILL\nG1 X30 Y20 E3\nG1 F2700 E-5\n;TIME_ELAPSED:%d\n" % (i, 0.2 * (i + 1), 1000 * (i + 1)))
+    chunks.append("M140 S0\nM84\n")
+    return chunks
 
 
 class GCodeWriter:
@@ -877,9 +891,42 @@ def _png_bytes(width, height):
             + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 
 
+FAKE_JPEG = b"\xff\xd8\xff\xe0fake-camera-frame\xff\xd9"
+
+
+class QTransform:
+    def __init__(self):
+        self.angle = 0
+
+    def rotate(self, angle):
+        self.angle += angle
+        return self
+
+
 class QImage:
-    def __init__(self, width, height):
+    def __init__(self, width, height, ops=()):
         self._w, self._h = width, height
+        self._null = False
+        self.ops = list(ops)
+
+    @staticmethod
+    def fromData(data):  # noqa: N802
+        if bytes(data).startswith(b"\xff\xd8"):
+            return QImage(640, 480)
+        image = QImage(0, 0)
+        image._null = True
+        return image
+
+    def mirrored(self, horizontal=False, vertical=True):
+        return QImage(self._w, self._h, self.ops + ["mirror-v" if vertical else "mirror-h"])
+
+    def transformed(self, transform):
+        w, h = (self._h, self._w) if transform.angle % 180 else (self._w, self._h)
+        return QImage(w, h, self.ops + ["rotate%d" % transform.angle])
+
+    def scaled(self, width, height, aspect=None, mode=None):
+        factor = min(width / float(self._w), height / float(self._h))
+        return QImage(int(self._w * factor), int(self._h * factor), self.ops + ["scaled"])
 
     def width(self):
         return self._w
@@ -888,7 +935,7 @@ class QImage:
         return self._h
 
     def isNull(self):  # noqa: N802
-        return False
+        return self._null
 
     def pixel(self, x, y):
         return (x * 31 + y * 17) & 0xFFFFFF
@@ -896,8 +943,12 @@ class QImage:
     def scaledToWidth(self, width, mode=None):  # noqa: N802
         return QImage(width, max(1, int(self._h * width / self._w)))
 
-    def save(self, buffer, fmt):
-        buffer._data = _png_bytes(self._w, self._h)
+    def save(self, buffer, fmt, quality=-1):
+        if fmt.upper() in ("JPG", "JPEG"):
+            buffer._data = (b"\xff\xd8" + ("%dx%d %s" % (self._w, self._h, ",".join(self.ops))).encode()
+                            + b"\xff\xd9")
+        else:
+            buffer._data = _png_bytes(self._w, self._h)
         return True
 
 
@@ -1353,6 +1404,25 @@ class LocalFileOutputDevice(OutputDevice):
         super().__init__("local_file", "Local File")
 
 
+class FakeReply:
+    """Just enough of QNetworkReply for a finished GET."""
+
+    def __init__(self, status, body):
+        self._status, self._body = status, body
+
+    def attribute(self, attribute):
+        return self._status
+
+    def error(self):
+        return 0
+
+    def errorString(self):  # noqa: N802
+        return ""
+
+    def readAll(self):  # noqa: N802
+        return self._body
+
+
 class ExtruderOutputModel:
     def __init__(self):
         self.hotendTemperature = 24.5
@@ -1403,6 +1473,37 @@ class OctoPrintOutputDevice(PrinterOutputDevice):
         self._waiting_for_printer = False
         self.printers = [PrinterOutputModel()]
         self.requests = []
+        self.webcamsModel = types.SimpleNamespace(items=[])
+        self.uploaded = None  # the G-code bytes the plugin "uploaded"
+        self.uploaded_name = None
+        self.filepos = 0
+        self.job_override = None  # replaces the /api/job answer when set
+        self.api_requests = []
+        self.api_status = 200
+
+    def get(self, target, on_finished):
+        """NetworkedPrinterOutputDevice.get(): the plugin adds the API key; replies arrive on the main thread."""
+        assert threading.current_thread() is self._env.main_thread
+        self.api_requests.append(target)
+        if target.split("?")[0] == "job":
+            body = json.dumps(self.job_api()).encode("utf-8")
+        else:
+            body = b"{}"
+        reply = FakeReply(self.api_status, body)
+        threading.Timer(0.05, lambda: self._env.app.callLater(lambda: on_finished(reply))).start()
+
+    def job_api(self):
+        if self.job_override is not None:
+            return self.job_override
+        printer = self.activePrinter
+        if self.uploaded is None:
+            return {"state": "Operational", "job": {"file": {"name": None, "size": None}},
+                    "progress": {"completion": None, "filepos": None, "printTime": None, "printTimeLeft": None}}
+        size = len(self.uploaded)
+        state = {"printing": "Printing", "paused": "Paused"}.get(printer.state, "Operational")
+        return {"state": state, "job": {"file": {"name": self.uploaded_name, "size": size, "origin": "local"}},
+                "progress": {"completion": 100.0 * self.filepos / size, "filepos": self.filepos,
+                             "printTime": 600, "printTimeLeft": 1800, "printTimeLeftOrigin": "estimate"}}
 
     @property
     def activePrinter(self):  # noqa: N802
@@ -1414,6 +1515,14 @@ class OctoPrintOutputDevice(PrinterOutputDevice):
         auto = self._env.global_stack.getMetaDataEntry("octoprint_auto_print", True)
         self._upload_options.autoPrint = str(auto).lower() in ("true", "1", "yes", "on")
         self.requests.append({"nodes": nodes, "file_name": file_name, "kwargs": kwargs})
+        # Like the plugin: writeStarted runs Cura's post-processing, then the G-code writer fills the upload.
+        post = PluginRegistry.getInstance().getPluginObject("PostProcessingPlugin")
+        if post._script_list:
+            post.execute(self)
+        stream = io.StringIO()
+        PluginRegistry.getInstance().getPluginObject("GCodeWriter").write(stream, None, 1)
+        self.uploaded = stream.getvalue().encode("utf-8")
+        self.uploaded_name = "%s.gcode" % file_name
         if self.confirmUploadOptions:
             return  # the plugin shows its upload options dialog and waits for the user
         printer = self.activePrinter
@@ -1619,8 +1728,15 @@ def install():
     global _ENV
     _module("PyQt6.QtCore", QUrl=QUrl, QBuffer=QBuffer,
             QIODevice=types.SimpleNamespace(OpenModeFlag=types.SimpleNamespace(WriteOnly=2)),
-            Qt=types.SimpleNamespace(TransformationMode=types.SimpleNamespace(SmoothTransformation=1)))
-    _module("PyQt6.QtGui", QGuiApplication=types.SimpleNamespace(clipboard=lambda: None), QImage=QImage)
+            Qt=types.SimpleNamespace(TransformationMode=types.SimpleNamespace(SmoothTransformation=1),
+                                     AspectRatioMode=types.SimpleNamespace(KeepAspectRatio=1)))
+    _module("PyQt6.QtGui", QGuiApplication=types.SimpleNamespace(clipboard=lambda: None), QImage=QImage,
+            QTransform=QTransform)
+    _module("PyQt6.QtNetwork",
+            QNetworkRequest=types.SimpleNamespace(Attribute=types.SimpleNamespace(HttpStatusCodeAttribute=0)),
+            QNetworkReply=types.SimpleNamespace(NetworkError=types.SimpleNamespace(NoError=0)))
+    _module("UM.Resources", Resources=types.SimpleNamespace(
+        getDataStoragePath=lambda: os.path.join(tempfile.gettempdir(), "fake-cura", "5.14")))
     _module("UM.Backend.Backend", BackendState=BackendState)
     _module("UM.Logger", Logger=Logger)
     _module("UM.Math.Quaternion", Quaternion=Quaternion)

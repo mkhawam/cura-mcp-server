@@ -70,6 +70,7 @@ class ServerTestCase(unittest.TestCase):
         self.url = self.runner.url
         self._ids = 0
         self.tmp = tempfile.mkdtemp(prefix="cura-mcp-test-")
+        os.environ["CURA_MCP_HISTORY_DIR"] = os.path.join(self.tmp, "history")
 
     def tearDown(self):
         self.runner.stop()
@@ -699,6 +700,259 @@ class PrinterTests(ServerTestCase):
         self.octoprint().connectionState = fake_cura.ConnectionState.Closed
         self.assertIn("not connected", self.err("send_to_printer", confirm=True))
         self.assertEqual(self.octoprint().requests, [])
+
+
+class CameraServer:
+    """A webcam like mjpg-streamer/camera-streamer behind OctoPrint: ?action=snapshot and ?action=stream."""
+
+    def __init__(self):
+        import http.server
+        import threading
+
+        frame = fake_cura.FAKE_JPEG
+        seen = self.seen_auth = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):  # noqa: N802
+                path, _, query = self.path.partition("?")
+                seen.append(self.headers.get("Authorization"))
+                if not path.startswith(("/webcam/", "/auth/", "/streamonly/")):
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                if path.startswith("/auth/") and self.headers.get("Authorization") != "Basic dXNlcjpwYXNz":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+                if "action=snapshot" in query and not path.startswith("/streamonly/"):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Content-Length", str(len(frame)))
+                    self.end_headers()
+                    self.wfile.write(frame)
+                    return
+                if "action=stream" in query:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "multipart/x-mixed-replace;boundary=frame")
+                    self.end_headers()
+                    length = "" if "nolength" in path else "Content-Length: %d\r\n" % len(frame)
+                    try:
+                        for _ in range(40):
+                            self.wfile.write(("--frame\r\nContent-Type: image/jpeg\r\n%s\r\n" % length).encode()
+                                             + frame + b"\r\n")
+                            self.wfile.flush()
+                            time.sleep(0.05)
+                    except OSError:
+                        pass  # the client hung up after its frame
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        self.base = "http://127.0.0.1:%d" % self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class MonitoringTests(ServerTestCase):
+    """get_print_progress, get_webcam_snapshot, log_print, get_print_history."""
+
+    def setUp(self):
+        super().setUp()
+        self.camera = CameraServer()
+        self.addCleanup(self.camera.stop)
+        self.device = next(d for d in self.env.app.output_devices.devices if d.getId() == "octoprint_ender")
+        self.set_camera("/webcam/?action=stream")
+
+    def set_camera(self, path, rotation=0, mirror=False, base=None):
+        self.device.webcamsModel.items = [{"name": "_default", "stream_url": (base or self.camera.base) + path,
+                                           "rotation": rotation, "mirror": mirror}]
+
+    def send(self):
+        self.ok("load_model", path=self.model_file())
+        self.ok("slice")
+        return self.ok("send_to_printer", confirm=True)
+
+    def offset(self, marker, nth=1):
+        position = -1
+        for _ in range(nth):
+            position = self.device.uploaded.index(marker, position + 1)
+        return position
+
+    def test_progress_tracks_layer_and_feature(self):
+        sent = self.send()
+        self.assertEqual(sent["history_id"], 1)
+        self.device.filepos = self.offset(b"G1 X30", nth=2) + 2  # layer 2, inside the infill
+        result, text = self.call("get_print_progress")
+        self.assertFalse(result["isError"], text)
+        self.assertNotIn("SECRET-API-KEY", text)
+        progress = json.loads(text)
+        layer = progress["layer"]
+        self.assertEqual((layer["layer"], layer["layer_count"], layer["z_mm"], layer["feature"], layer["phase"]),
+                         (2, 3, 0.4, "FILL", "printing"))
+        self.assertEqual(layer["cura_layer_number"], 1)
+        self.assertEqual(progress["octoprint"]["state"], "Printing")
+        self.assertEqual(progress["octoprint"]["print_time_left"], "30m 0s")
+        self.assertEqual(progress["history_id"], 1)
+        self.assertEqual(progress["printer_state"], "printing")
+        # Our own query string keeps the plugin's polling callback for "job" intact.
+        self.assertEqual(self.device.api_requests[-1], "job?source=cura-mcp")
+
+    def test_progress_start_end_and_finished(self):
+        self.send()
+        self.device.filepos = 5
+        self.assertEqual(self.ok("get_print_progress")["layer"]["phase"], "start_gcode")
+        self.device.filepos = len(self.device.uploaded) - 2
+        self.device.activePrinter.state = "idle"
+        progress = self.ok("get_print_progress")
+        self.assertEqual((progress["layer"]["layer"], progress["layer"]["phase"]), (3, "end_gcode"))
+        self.device.filepos = len(self.device.uploaded)
+        self.assertIn("log_print(id=1", self.ok("get_print_progress")["next_step"])
+
+    def test_progress_with_post_processing_and_cura_button(self):
+        # Printed with Cura's own button (not send_to_printer) and a post-processing script.
+        self.ok("load_model", path=self.model_file())
+        self.ok("slice")
+        fake_cura.PluginRegistry.getInstance().getPluginObject("PostProcessingPlugin")._script_list = ["script"]
+        self.env.app.callLater(lambda: self.device.requestWrite([], "button_job"))
+        deadline = time.time() + 5
+        while self.device.uploaded is None and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertIn(b";POSTPROCESSED", self.device.uploaded)
+        self.device.filepos = self.offset(b";LAYER:2") + 3
+        progress = self.ok("get_print_progress")
+        self.assertEqual(progress["layer"]["layer"], 3)
+        self.assertNotIn("history_id", progress)
+
+    def test_progress_for_a_foreign_file(self):
+        self.device.job_override = {"state": "Printing", "job": {"file": {"name": "other.gcode", "size": 12345}},
+                                    "progress": {"completion": 10.0, "filepos": 1234, "printTime": 60,
+                                                 "printTimeLeft": 600}}
+        progress = self.ok("get_print_progress")
+        self.assertNotIn("layer", progress)
+        self.assertIn("wasn't sliced in this Cura", progress["layer_note"])  # nothing sliced at all
+        self.ok("load_model", path=self.model_file())
+        self.ok("slice")
+        progress = self.ok("get_print_progress")
+        self.assertIn("wasn't sliced in this Cura", progress["layer_note"])
+        self.assertEqual(progress["octoprint"]["completion_pct"], 10.0)
+
+    def test_progress_when_octoprint_fails(self):
+        self.device.api_status = 403
+        progress = self.ok("get_print_progress")
+        self.assertIn("HTTP 403", progress["note"])
+        self.assertEqual(progress["printer_state"], "idle")
+
+    def test_webcam_snapshot(self):
+        result, text = self.call("get_webcam_snapshot")
+        self.assertFalse(result["isError"], text)
+        info = json.loads(text)
+        self.assertEqual((info["camera"], info["width"], info["height"]), ("default", 640, 480))
+        self.assertTrue(info["source"].endswith("/webcam/?action=snapshot"))
+        self.assertEqual(info["print"]["printer_state"], "idle")
+        image = next(c for c in result["content"] if c["type"] == "image")
+        self.assertEqual(image["mimeType"], "image/jpeg")
+        self.assertEqual(base64.b64decode(image["data"]), fake_cura.FAKE_JPEG)  # untouched when nothing to fix
+
+    def test_webcam_stream_fallback_rotation_and_size(self):
+        for path in ("/streamonly/?action=stream", "/streamonly/nolength/?action=stream"):
+            self.set_camera(path, rotation=-90, mirror=True)
+            result, text = self.call("get_webcam_snapshot", max_size=320, include_status=False)
+            self.assertFalse(result["isError"], text)
+            info = json.loads(text)
+            self.assertTrue(info["source"].endswith("action=stream"), info["source"])
+            self.assertEqual((info["width"], info["height"]), (240, 320))
+            self.assertIn("rotation -90", info["orientation"])
+            data = base64.b64decode(next(c for c in result["content"] if c["type"] == "image")["data"])
+            self.assertIn(b"mirror-v,rotate-90,scaled", data)
+            self.assertNotIn("print", info)
+
+    def test_webcam_login_is_used_but_never_shown(self):
+        host = self.camera.base.replace("http://", "http://user:pass@")
+        self.set_camera("/auth/?action=stream", base=host)
+        result, text = self.call("get_webcam_snapshot")
+        self.assertFalse(result["isError"], text)
+        self.assertNotIn("pass", text)
+        self.assertIn("Basic dXNlcjpwYXNz", self.camera.seen_auth)
+
+    def test_webcam_errors(self):
+        self.device.webcamsModel.items = []
+        self.assertIn("No camera is set up", self.err("get_webcam_snapshot"))
+        self.set_camera("/missing/?action=stream")
+        self.assertIn("Couldn't get an image", self.err("get_webcam_snapshot"))
+        self.set_camera("/webcam/?action=stream")
+        self.assertIn("No camera 'side'", self.err("get_webcam_snapshot", camera="side"))
+        self.assertIn("No printer device", self.err("get_webcam_snapshot", device="nope"))
+
+    def test_send_records_the_print(self):
+        self.ok("load_model", path=self.model_file())
+        self.ok("set_settings", settings={"infill_sparse_density": 30})
+        self.ok("slice")
+        self.ok("send_to_printer", confirm=True)
+        entry = self.ok("get_print_history", id=1)
+        self.assertEqual((entry["source"], entry["outcome"], entry["job_name"]), ("send_to_printer", "sent", "CFFF_cube"))
+        self.assertEqual(entry["file_size_bytes"], len(self.device.uploaded))
+        self.assertEqual(entry["user_changes"]["extruder_0"]["infill_sparse_density"], 30)
+        self.assertEqual(entry["settings"]["infill_sparse_density"], 30)
+        self.assertEqual(entry["printer"]["name"], "My Fake Printer")
+        self.assertEqual(entry["objects"][0]["name"], "cube.stl")
+        self.assertIn("print_time_s", entry["estimate"])
+        self.assertTrue(entry["history_file"].startswith(os.path.join(self.tmp, "history")))
+
+    def test_log_print_and_history(self):
+        self.send()
+        photo = os.path.join(self.tmp, "result.jpg")
+        with open(photo, "wb") as handle:
+            handle.write(fake_cura.FAKE_JPEG)
+        logged = self.ok("log_print", id=1, outcome="partial", rating=3, defects=["stringing", "z_seam"],
+                         notes="Strings between the towers", lesson="Try retraction 6 mm",
+                         photos=[photo], attach_webcam_snapshot=True)
+        self.assertEqual(logged["recorded"]["photos"], 2)
+        self.assertEqual(logged["recorded"]["lessons"], ["Try retraction 6 mm"])
+        folder = os.path.join(self.tmp, "history", "photos")
+        self.assertEqual(sorted(os.listdir(folder)), ["print-1-1.jpg", "print-1-2.jpg"])
+        # Logging the same note again doesn't duplicate it.
+        self.ok("log_print", id=1, notes="Strings between the towers")
+        # A print made without send_to_printer.
+        new = self.ok("log_print", outcome="success", rating=5, job_name="bracket")
+        self.assertEqual(new["recorded"]["id"], 2)
+        self.assertEqual(self.ok("get_print_history", id=2)["source"], "log_print")
+
+        history = self.ok("get_print_history")
+        self.assertEqual(history["summary"]["prints"], 2)
+        self.assertEqual(history["summary"]["by_outcome"], {"partial": 1, "success": 1})
+        self.assertEqual(history["summary"]["defects"], {"stringing": 1, "z_seam": 1})
+        self.assertEqual([p["id"] for p in history["prints"]], [2, 1])
+        self.assertEqual(history["prints"][1]["notes"], ["Strings between the towers"])
+        self.assertEqual(self.ok("get_print_history", defect="stringing")["summary"]["prints"], 1)
+        self.assertEqual(self.ok("get_print_history", outcome="failed")["summary"]["prints"], 0)
+        self.assertEqual(self.ok("get_print_history", printer="fake")["summary"]["prints"], 2)
+        self.assertEqual(self.ok("get_print_history", printer="ender")["summary"]["prints"], 0)
+        self.assertEqual(self.ok("get_print_history", query="retraction")["summary"]["prints"], 1)
+        self.assertEqual(self.ok("get_print_history", limit=1)["prints"][0]["id"], 2)
+
+        result, _ = self.call("get_print_history", id=1, include_photos=True)
+        self.assertEqual(len([c for c in result["content"] if c["type"] == "image"]), 2)
+
+        self.assertIn("No recorded print #9", self.err("log_print", id=9, outcome="success"))
+        self.assertIn("outcome must be", self.err("log_print", outcome="sent"))
+        self.assertIn("Give the outcome", self.err("log_print", notes="hm"))
+        self.assertIn("rating must be", self.err("log_print", id=1, rating=6))
+        self.assertIn("defects must be", self.err("log_print", id=1, defects=["wobbly"]))
+        self.assertIn("Photo not found", self.err("log_print", id=1, photos=[os.path.join(self.tmp, "nope.jpg")]))
+
+    def test_log_print_without_camera_still_records(self):
+        self.device.webcamsModel.items = []
+        logged = self.ok("log_print", outcome="failed", defects=["spaghetti"], attach_webcam_snapshot=True)
+        self.assertIn("No webcam photo", logged["warnings"][0])
+        self.assertNotIn("photos", logged["recorded"])
 
 
 class MachineTests(ServerTestCase):

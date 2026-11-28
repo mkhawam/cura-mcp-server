@@ -5,7 +5,8 @@ A plugin for [UltiMaker Cura](https://ultimaker.com/software/ultimaker-cura/) 5.
 (Claude Code, Claude Desktop, VS Code, anything that speaks MCP) can then drive the live Cura window:
 load models, arrange and transform them, read and change settings, materials and per-object
 overrides, slice, compare setting variants and orientations, inspect the layers, export G-code, add
-printers (including ones Cura doesn't know), and send, pause or cancel prints on a connected printer.
+printers (including ones Cura doesn't know), send, pause or cancel prints on a connected printer, watch
+a print through its webcam layer by layer, and keep a print history to learn from.
 
 - Standalone and in-process: no relay service and no headless CuraEngine wrapper.
 - Standard library only, so nothing needs installing into Cura's bundled Python.
@@ -85,7 +86,7 @@ loaded." The Node alternative is `npx mcp-remote http://127.0.0.1:7789/mcp`.
 
 ## Tools
 
-42 tools. Read-only ones are marked as such to clients; destructive ones (`clear_build_plate`,
+46 tools. Read-only ones are marked as such to clients; destructive ones (`clear_build_plate`,
 `delete_object`, `reset_settings`, `remove_printer`, `send_to_printer`, `cancel_print`) carry the
 destructive hint, and the ones that can't be undone require `confirm: true`.
 
@@ -152,6 +153,15 @@ destructive hint, and the ones that can't be undone require `confirm: true`.
 | `pause_print`, `resume_print` | Pause or resume the running job, like Cura's Monitor tab |
 | `cancel_print` | Abort the running job (needs `confirm: true`) |
 
+**Watch and learn** (see [Watching prints and the print history](#watching-prints-and-the-print-history))
+
+| Tool | What it does |
+| --- | --- |
+| `get_print_progress` | The layer being printed, its height and feature (wall, infill, support), temperatures and time left |
+| `get_webcam_snapshot` | A photo from the printer's webcam, plus the progress at that moment |
+| `log_print` | Record how a print turned out: outcome, rating, defects, notes, a lesson for next time, photos |
+| `get_print_history` | Past prints with their printer, material, settings and outcome; filter by defect, material, printer |
+
 **Coordinates** are printer millimetres relative to the centre of the build plate: x right, y toward
 the back, z up. An object's position is its bounding-box centre in x/y and its bottom in z.
 
@@ -205,12 +215,46 @@ the same way.
 - If OctoPrint is busy or the printer is offline, the tool reports the plugin's error; Cura's own message
   offers to queue the job instead.
 
+## Watching prints and the print history
+
+**Progress by layer.** `get_print_progress` asks OctoPrint where it is in the file, through the OctoPrint
+plugin's own connection, and matches that to the G-code Cura produced. You get the layer (numbered like
+`preview_layers`), its height, and what's being printed (outer wall, infill, support, ...). This works
+for jobs sent with `send_to_printer` or Cura's print button, as long as the file was sliced in the
+running Cura. For other files you get OctoPrint's percentage and time left only.
+
+**Camera.** `get_webcam_snapshot` grabs a frame from the webcam that OctoPrint reports and Cura shows in
+its Monitor tab (the snapshot URL if there is one, otherwise the first frame of the stream). The image
+is rotated and mirrored the way Cura shows it, and comes with the current layer and temperatures. An AI
+client can compare it with `preview_layers` at the same layer, and check the first layers, spaghetti,
+warping or layer shifts. If OctoPrint uses an HTTP login, it's used for the camera but never shown.
+
+**History.** Every print sent with `send_to_printer` is recorded with the printer, material, nozzle,
+quality profile, the key settings (layer height, temperatures, speeds, retraction, cooling, support,
+adhesion), your changes from the profile, the objects and Cura's estimate. Afterwards, `log_print` adds
+how it went: outcome, a 1–5 rating, defects from a fixed list (stringing, warping, layer_shift, ...),
+notes, a lesson for next time, and photos from the webcam or your phone. `get_print_history` lists past
+prints with counts by outcome and defect, so an AI client can look up what worked on this printer and
+material before preparing the next print. Prints made another way can be logged too; they're recorded
+with the settings Cura has when you log them.
+
+The history lives in `mcp_print_history/history.json` next to Cura's per-version settings folders
+(`%APPDATA%\cura` on Windows, `~/.local/share/cura` on Linux, `~/Library/Application Support/cura` on
+macOS), with photos in `mcp_print_history/photos`. It's shared by all Cura versions; set
+`CURA_MCP_HISTORY_DIR` to keep it elsewhere.
+
+An AI client only checks when asked or on a schedule (for example Claude Code's `/loop`), so it notices a
+failure within minutes, not seconds. For instant failure detection, use a dedicated OctoPrint plugin
+such as Obico alongside it. Clients are told to pause a print only when you asked them to watch it, and
+never to cancel without your OK.
+
 ## Configuration
 
 | Preference (`cura.cfg`, section `[mcp_server]`) | Environment variable | Default |
 | --- | --- | --- |
 | `port` | `CURA_MCP_PORT` | `7789` |
 | `token` (bearer token; empty = off) | `CURA_MCP_TOKEN` | empty |
+| — (print history folder) | `CURA_MCP_HISTORY_DIR` | `mcp_print_history` next to Cura's settings folders |
 
 Environment variables take precedence. With a token set, clients must send
 `Authorization: Bearer <token>`. For Claude Code use `--header "Authorization: Bearer <token>"`; for the
@@ -250,4 +294,5 @@ python -m unittest discover -s tests -t .
 ```
 
 They cover both protocol eras, header validation, Origin/Host/token checks, every tool against a
-fake scene, backend, printer registry and OctoPrint device, and the stdio bridge run as a subprocess.
+fake scene, backend, printer registry, OctoPrint device and webcam server, and the stdio bridge run as a
+subprocess.

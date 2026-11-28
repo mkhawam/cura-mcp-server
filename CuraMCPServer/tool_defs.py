@@ -41,6 +41,19 @@ Typical workflow:
    job progress, and send_to_printer starts a real print, so only use it after the user agreed.
 undo / redo revert changes to objects, like Ctrl+Z in Cura.
 
+Watching a print and learning from it:
+- get_print_progress gives the layer being printed, its height and the feature (wall, infill,
+  support) when the file was sliced in this Cura; get_webcam_snapshot returns the printer's camera
+  image with the same status. Compare the photo with preview_layers at that layer.
+- The first layers matter most: check them closely (adhesion, squish, gaps). Look for spaghetti,
+  a part knocked loose, layer shifts, warping corners and blobs.
+- If the user asked you to watch a print and it is clearly failing, pause_print and tell them what
+  you saw. Never cancel_print without the user's OK.
+- Every print sent with send_to_printer is recorded in the print history. When a print ends, ask
+  the user how it went and record it with log_print (outcome, defects, notes, a lesson for next time,
+  optionally a webcam or phone photo). Before preparing a print, check get_print_history for this
+  printer and material and reuse what worked; say which past prints your choices come from.
+
 Printers: search_printer_definitions finds Cura's built-in profiles; add_printer adds one, or a Custom
 FFF printer from specs when Cura doesn't know the machine; get/set_machine_settings edit build volume,
 nozzle, G-code flavor and start/end G-code. Optimising: compare_variants slices several setting
@@ -55,6 +68,17 @@ for object transforms.
 """
 
 _EMPTY = {"type": "object", "properties": {}, "additionalProperties": False}
+
+PRINT_OUTCOMES = ["sent", "success", "partial", "failed", "cancelled"]
+PRINT_DEFECTS = [
+    "stringing", "warping", "poor_bed_adhesion", "first_layer_issues", "elephant_foot", "layer_shift",
+    "under_extrusion", "over_extrusion", "z_seam", "blobs", "ghosting", "sagging_overhangs", "poor_bridging",
+    "support_hard_to_remove", "support_failed", "spaghetti", "clogged_nozzle", "layer_separation",
+    "dimensional_inaccuracy", "rough_top_surface", "other",
+]
+
+_DEVICE = {"type": "string", "description": "Output device id from get_printer_status. Default: the printer that "
+                                            "is printing, or the OctoPrint one."}
 
 _OBJECT_ID = {"type": "integer", "description": "Object id from list_objects or load_model."}
 
@@ -845,6 +869,103 @@ TOOLS = [
             "additionalProperties": False,
         },
         "annotations": dict(_ann(False, destructive=True, idempotent=True, title="Cancel print"), openWorldHint=True),
+    },
+    {
+        "name": "get_print_progress",
+        "title": "Get print progress",
+        "description": (
+            "Where the running print is: the layer being printed (1-based, like preview_layers), its height and "
+            "the feature (e.g. WALL-OUTER, FILL, SUPPORT), plus temperatures, OctoPrint's completion and time "
+            "left. The layer is known when the printing file was sliced in this Cura (sent with send_to_printer "
+            "or Cura's print button). Also says which print-history entry the job belongs to."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "device": _DEVICE,
+                "timeout_s": {"type": "number", "minimum": 2, "maximum": 60, "default": 10},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": dict(_ann(True, title="Get print progress"), openWorldHint=True),
+    },
+    {
+        "name": "get_webcam_snapshot",
+        "title": "Get webcam snapshot",
+        "description": (
+            "A photo of the printer from its webcam (the camera OctoPrint shows in Cura's Monitor tab), turned "
+            "the way Cura shows it, plus the print progress (layer, height, feature, temperatures) at the moment "
+            "it was taken. Use it to check how a print is going, e.g. the first layer, spaghetti or warping."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "device": _DEVICE,
+                "camera": {"type": ["string", "integer"],
+                           "description": "Camera name or index when OctoPrint has several. Default: the first."},
+                "max_size": {"type": "integer", "minimum": 160, "maximum": 4096, "default": 1280,
+                             "description": "Longest side of the returned image in pixels."},
+                "include_status": {"type": "boolean", "default": True},
+                "timeout_s": {"type": "number", "minimum": 2, "maximum": 60, "default": 15},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": dict(_ann(True, title="Get webcam snapshot"), openWorldHint=True),
+    },
+    {
+        "name": "log_print",
+        "title": "Log print outcome",
+        "description": (
+            "Record how a print turned out in the print history, so later prints can learn from it. With id, "
+            "updates a print recorded by send_to_printer (get_print_progress and get_print_history show the id); "
+            "without id, records a new print with the printer, material and settings Cura has now. Store what "
+            "the user reports: outcome, rating, defects, notes, and a lesson (what to change next time). Photos "
+            "can be attached from the webcam or from image files."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer", "description": "History id of the print to update."},
+                "outcome": {"type": "string", "enum": PRINT_OUTCOMES[1:]},
+                "rating": {"type": "integer", "minimum": 1, "maximum": 5, "description": "The user's rating."},
+                "defects": {"type": "array", "items": {"type": "string", "enum": PRINT_DEFECTS}},
+                "notes": {"type": "string", "description": "What happened, in the user's words."},
+                "lesson": {"type": "string",
+                           "description": "What to do differently next time, e.g. 'retraction 6 mm fixed stringing'."},
+                "job_name": {"type": "string"},
+                "photos": {"type": "array", "items": {"type": "string"},
+                           "description": "Absolute paths of photos of the result (JPEG/PNG/WebP/HEIC) to keep."},
+                "attach_webcam_snapshot": {"type": "boolean", "default": False},
+                "device": _DEVICE,
+            },
+            "additionalProperties": False,
+        },
+        "annotations": _ann(False, title="Log print outcome"),
+    },
+    {
+        "name": "get_print_history",
+        "title": "Get print history",
+        "description": (
+            "Past prints with their printer, material, nozzle, quality, key settings and the user's changes, "
+            "outcome, rating, defects, notes and lessons, newest first, plus counts by outcome and defect. "
+            "Filter by outcome, defect, printer, material or text. With id, returns one print in full, "
+            "optionally with its photos. Check it before preparing a print to reuse what worked."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer"},
+                "include_photos": {"type": "boolean", "default": False, "description": "With id: return photos."},
+                "outcome": {"type": "string", "enum": PRINT_OUTCOMES},
+                "defect": {"type": "string", "enum": PRINT_DEFECTS},
+                "printer": {"type": "string", "description": "Part of the printer name."},
+                "material": {"type": "string", "description": "Part of the material name, brand or type."},
+                "query": {"type": "string", "description": "Text in the job name, notes, lessons or object names."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": _ann(True, idempotent=True, title="Get print history"),
     },
     {
         "name": "export_gcode",
