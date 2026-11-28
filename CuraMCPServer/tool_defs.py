@@ -31,9 +31,15 @@ Typical workflow:
 3. Optionally move_object / rotate_object / scale_object / arrange_all, and check
    list_objects for objects outside the build area.
 4. Optionally change settings: search_settings to find setting keys, then set_settings.
-   set_quality_profile switches the base profile (layer height) and intent.
+   set_quality_profile switches the base profile (layer height) and intent; list_materials and
+   set_material / set_nozzle change what's loaded. set_object_settings overrides settings for one
+   object (or makes it an infill/cutting/support mesh); add_support_blocker stops support in a box.
 5. slice, which waits for CuraEngine and returns the print time and material estimate.
-6. export_gcode to write the result to a file. get_snapshot returns an image of the plate.
+6. preview_layers to look at the sliced layers (supports, first layer) before printing.
+7. export_gcode to write the result to a file. get_snapshot returns an image of the plate.
+   If Cura is connected to a printer (e.g. OctoPrint), get_printer_status shows temperatures and
+   job progress, and send_to_printer starts a real print, so only use it after the user agreed.
+undo / redo revert changes to objects, like Ctrl+Z in Cura.
 
 Object ids are small integers from list_objects/load_model; they stay stable while Cura runs.
 Settings use Cura's internal keys (e.g. layer_height, infill_sparse_density, support_enable,
@@ -45,6 +51,14 @@ for object transforms.
 _EMPTY = {"type": "object", "properties": {}, "additionalProperties": False}
 
 _OBJECT_ID = {"type": "integer", "description": "Object id from list_objects or load_model."}
+
+_CAMERA = {
+    "type": "string",
+    "enum": ["3d", "front", "top", "bottom", "left", "right"],
+    "description": "Move Cura's camera to this preset view first (same as Cura's View menu). Default: leave it.",
+}
+
+MESH_TYPES = ["normal", "infill_mesh", "cutting_mesh", "support_mesh", "anti_overhang_mesh"]
 
 _EXTRUDER = {
     "description": (
@@ -167,7 +181,8 @@ TOOLS = [
         "title": "Get snapshot",
         "description": (
             "PNG image of the build plate. mode \"model\" renders the objects from an isometric angle "
-            "(square image); mode \"window\" captures the whole Cura window as currently shown."
+            "(square image); mode \"window\" captures the whole Cura window as currently shown, optionally "
+            "after moving the camera to a preset view."
         ),
         "inputSchema": {
             "type": "object",
@@ -180,10 +195,70 @@ TOOLS = [
                     "default": 768,
                     "description": "Image width in pixels (model mode is square; window mode keeps aspect ratio).",
                 },
+                "camera": _CAMERA,
             },
             "additionalProperties": False,
         },
         "annotations": _ann(True, idempotent=True, title="Get snapshot"),
+    },
+    {
+        "name": "list_materials",
+        "title": "List materials",
+        "description": (
+            "List the materials Cura offers for an extruder (matching its nozzle and filament diameter), with id, "
+            "name, brand, type and colour, plus the nozzle sizes the printer supports. Filter with query, brand "
+            "or type."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "extruder": {"type": "integer", "minimum": 0, "description": "Defaults to the active extruder."},
+                "query": {"type": "string", "description": "Words to match in name, brand, type or colour."},
+                "brand": {"type": "string"},
+                "type": {"type": "string", "description": "Material type, e.g. PLA, PETG, ABS, TPU."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 40},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": _ann(True, idempotent=True, title="List materials"),
+    },
+    {
+        "name": "get_object_settings",
+        "title": "Get object settings",
+        "description": (
+            "Per-object setup of one object: its mesh type (normal model, infill mesh, cutting mesh, support "
+            "mesh or support blocker), its extruder, the settings overridden for just this object, and any "
+            "support blockers or modifier meshes attached to it."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"id": _OBJECT_ID},
+            "required": ["id"],
+            "additionalProperties": False,
+        },
+        "annotations": _ann(True, idempotent=True, title="Get object settings"),
+    },
+    {
+        "name": "preview_layers",
+        "title": "Preview sliced layers",
+        "description": (
+            "Inspect the sliced result: opens Cura's Preview, shows the print up to a given layer (1 = first "
+            "layer, default = top layer) from a camera preset, and returns a PNG of the window with the layer "
+            "count and the layer's height. Use it to check supports, first layer and overhangs. Requires a "
+            "completed slice. Cura returns to the previous view afterwards unless stay_in_preview is true."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "layer": {"type": "integer", "minimum": 1},
+                "camera": _CAMERA,
+                "size": {"type": "integer", "minimum": 64, "maximum": 2048, "default": 1024},
+                "stay_in_preview": {"type": "boolean", "default": False},
+                "timeout_s": {"type": "number", "minimum": 5, "maximum": 600, "default": 60},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": _ann(True, idempotent=True, title="Preview sliced layers"),
     },
     # ------------------------------------------------------------------ changes
     {
@@ -386,6 +461,137 @@ TOOLS = [
         "annotations": _ann(False, idempotent=True, title="Set active printer"),
     },
     {
+        "name": "set_material",
+        "title": "Set material",
+        "description": (
+            "Load a material into an extruder (default: the active one), by id or name from list_materials. "
+            "Cura may switch the quality profile if the current one isn't available for the new material; the "
+            "result says which quality is active."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "material": {"type": "string", "description": "Material id (e.g. generic_petg) or its name."},
+                "extruder": {"type": "integer", "minimum": 0},
+            },
+            "required": ["material"],
+            "additionalProperties": False,
+        },
+        "annotations": _ann(False, idempotent=True, title="Set material"),
+    },
+    {
+        "name": "set_nozzle",
+        "title": "Set nozzle",
+        "description": (
+            "Switch an extruder's nozzle (variant), e.g. \"0.6mm Nozzle\", for printers that offer several "
+            "(list_materials shows them). Cura may change the material or quality to match."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "nozzle": {"type": "string"},
+                "extruder": {"type": "integer", "minimum": 0},
+            },
+            "required": ["nozzle"],
+            "additionalProperties": False,
+        },
+        "annotations": _ann(False, idempotent=True, title="Set nozzle"),
+    },
+    {
+        "name": "set_object_settings",
+        "title": "Set object settings",
+        "description": (
+            "Change settings for one object only (Cura's Per Model Settings): override settings such as "
+            "infill_sparse_density or wall_line_count, change the object's mesh type, assign it to an extruder, "
+            "or remove overrides. mesh_type turns the object into an infill_mesh (changes infill where it "
+            "overlaps other models), cutting_mesh, support_mesh, anti_overhang_mesh (support blocker) or back to "
+            "normal. Only settings that Cura allows per object are accepted."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": _OBJECT_ID,
+                "settings": {
+                    "type": "object",
+                    "description": "Map of setting key to value for this object only.",
+                    "additionalProperties": True,
+                },
+                "mesh_type": {"type": "string", "enum": MESH_TYPES},
+                "extruder": {"type": "integer", "minimum": 0},
+                "reset": {
+                    "description": "Setting keys whose per-object override to remove, or \"all\".",
+                    "oneOf": [{"type": "array", "items": {"type": "string"}}, {"type": "string", "enum": ["all"]}],
+                },
+            },
+            "required": ["id"],
+            "additionalProperties": False,
+        },
+        "annotations": _ann(False, idempotent=True, title="Set object settings"),
+    },
+    {
+        "name": "add_support_blocker",
+        "title": "Add support blocker",
+        "description": (
+            "Attach a support blocker (a box where Cura generates no support) to an object, like Cura's Support "
+            "Blocker tool. x/y give the box centre and z its bottom, in printer coordinates; they default to the "
+            "object's centre on the plate. The blocker moves with the object and can be removed with "
+            "delete_object using the returned id."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": _OBJECT_ID,
+                "x": {"type": "number"},
+                "y": {"type": "number"},
+                "z": {"type": "number", "description": "Bottom of the box in mm (default 0)."},
+                "size": {
+                    "description": "Edge length in mm (default 10), or {x, y, z} for a box.",
+                    "oneOf": [
+                        {"type": "number", "exclusiveMinimum": 0},
+                        {
+                            "type": "object",
+                            "properties": {
+                                "x": {"type": "number", "exclusiveMinimum": 0},
+                                "y": {"type": "number", "exclusiveMinimum": 0},
+                                "z": {"type": "number", "exclusiveMinimum": 0},
+                            },
+                            "additionalProperties": False,
+                        },
+                    ],
+                },
+            },
+            "required": ["id"],
+            "additionalProperties": False,
+        },
+        "annotations": _ann(False, title="Add support blocker"),
+    },
+    {
+        "name": "undo",
+        "title": "Undo",
+        "description": (
+            "Undo the last change(s) to objects on the build plate (load, move, rotate, scale, delete, "
+            "arrange, blockers), like Ctrl+Z in Cura. This includes changes the user made in Cura. Setting "
+            "changes are not on Cura's undo stack; use reset_settings or set_settings for those."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"steps": {"type": "integer", "minimum": 1, "maximum": 50, "default": 1}},
+            "additionalProperties": False,
+        },
+        "annotations": _ann(False, title="Undo"),
+    },
+    {
+        "name": "redo",
+        "title": "Redo",
+        "description": "Redo build-plate changes that were undone, like Ctrl+Y in Cura.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"steps": {"type": "integer", "minimum": 1, "maximum": 50, "default": 1}},
+            "additionalProperties": False,
+        },
+        "annotations": _ann(False, title="Redo"),
+    },
+    {
         "name": "slice",
         "title": "Slice",
         "description": (
@@ -398,6 +604,47 @@ TOOLS = [
             "additionalProperties": False,
         },
         "annotations": _ann(False, idempotent=True, title="Slice"),
+    },
+    {
+        "name": "get_printer_status",
+        "title": "Get printer status",
+        "description": (
+            "Live status of the printers Cura is connected to (OctoPrint via the OctoPrint Connection plugin, "
+            "USB, or network printers): connection state, printer state, hotend and bed temperatures "
+            "(actual/target), and the current print job with progress and time. Returns an empty list with a "
+            "hint when no printer connection is set up."
+        ),
+        "inputSchema": _EMPTY,
+        "annotations": dict(_ann(True, idempotent=True, title="Get printer status"), openWorldHint=True),
+    },
+    {
+        "name": "send_to_printer",
+        "title": "Send to printer",
+        "description": (
+            "STARTS A PHYSICAL PRINT. Sends the sliced job to a connected printer, e.g. through OctoPrint, exactly "
+            "like Cura's 'Print with OctoPrint' button. Depending on the OctoPrint plugin's settings the job "
+            "starts printing right away or is only uploaded. Only call this after the user has explicitly agreed "
+            "to start this print, and pass confirm=true. Requires a completed slice. Use get_printer_status first "
+            "to check the printer is connected and idle."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "confirm": {
+                    "type": "boolean",
+                    "const": True,
+                    "description": "Must be true: the user has confirmed they want to start this print now.",
+                },
+                "device": {"type": "string", "description": "Output device id from get_printer_status. "
+                                                           "Default: the OctoPrint device, or the only printer."},
+                "timeout_s": {"type": "number", "minimum": 5, "maximum": 600, "default": 120,
+                              "description": "How long to follow the upload before returning."},
+            },
+            "required": ["confirm"],
+            "additionalProperties": False,
+        },
+        "annotations": dict(_ann(False, destructive=True, idempotent=False, title="Send to printer"),
+                            openWorldHint=True),
     },
     {
         "name": "export_gcode",

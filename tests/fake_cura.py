@@ -6,6 +6,7 @@ environment with a fake Qt main thread (a worker thread draining a queue that
 changes on a timer.
 """
 
+import contextlib
 import enum
 import math
 import queue
@@ -113,6 +114,8 @@ class MeshData:
 
 
 class SceneNode:
+    TransformSpace = types.SimpleNamespace(Local=1, Parent=2, World=3)
+
     def __init__(self, name="", half_extents=(10, 10, 10), file_name=None, parent=None, sliceable=True):
         self._name = name
         self._half = Vector(*half_extents)  # scene axes (x, y-up, z)
@@ -124,8 +127,33 @@ class SceneNode:
         self._sliceable = sliceable
         self._mesh = MeshData(file_name) if sliceable else None
         self._outside = False
+        self._stack = None  # per-object settings (SettingOverrideDecorator)
+        self._extruder_id = None
         if parent is not None:
             parent.addChild(self)
+
+    def addDecorator(self, decorator):  # noqa: N802
+        if isinstance(decorator, SettingOverrideDecorator):
+            self._stack = PerObjectStack()
+        elif isinstance(decorator, SliceableObjectDecorator):
+            self._sliceable = True
+
+    def getLocalTransformation(self):  # noqa: N802
+        return (self.getPosition(), self.getScale(), [row[:] for row in self._orientation])
+
+    def setTransformation(self, transformation):  # noqa: N802
+        position, scale, orientation = transformation
+        self._move_children(position - self._position)
+        self._position, self._scale = Vector(position.x, position.y, position.z), Vector(scale.x, scale.y, scale.z)
+        self._orientation = [row[:] for row in orientation]
+
+    def _move_children(self, delta):
+        for child in self._children:  # attachments move with their object
+            child._position = child._position + delta
+            child._move_children(delta)
+
+    def setPosition(self, position, space=None):  # noqa: N802
+        self.translate(position - self._position)
 
     def addChild(self, child):  # noqa: N802
         child._parent = self
@@ -147,11 +175,18 @@ class SceneNode:
     def getMeshData(self):  # noqa: N802
         return self._mesh
 
-    def callDecoration(self, name):  # noqa: N802
+    def callDecoration(self, name, *args):  # noqa: N802
         if not self._sliceable:
             return None
-        return {"isSliceable": True, "isGroup": False, "getBuildPlateNumber": 0,
-                "getActiveExtruderPosition": "0"}.get(name)
+        if name == "getStack":
+            return self._stack
+        if name == "setActiveExtruder":
+            self._extruder_id = args[0]
+            return None
+        if name == "getActiveExtruderPosition":
+            ids = [e.getId() for e in _ENV.global_stack.extruderList]
+            return str(ids.index(self._extruder_id)) if self._extruder_id in ids else "0"
+        return {"isSliceable": True, "isGroup": False, "getBuildPlateNumber": 0}.get(name)
 
     def isOutsideBuildArea(self):  # noqa: N802
         return self._outside
@@ -169,8 +204,9 @@ class SceneNode:
                                 self._position.z * scale.z / old.z)
         self._scale = Vector(scale.x, scale.y, scale.z)
 
-    def translate(self, delta):
+    def translate(self, delta, space=None):
         self._position = self._position + delta
+        self._move_children(delta)
 
     def rotate(self, quaternion):
         self._orientation = _matmul(quaternion.matrix(), self._orientation)
@@ -198,45 +234,103 @@ def DepthFirstIterator(root):  # noqa: N802
 
 
 class Operation:
+    def __init__(self):
+        self._timestamp = 0
+        self._always_merge = False
+
     def push(self):
-        self.redo()
+        _ENV.app.operation_stack.push(self)
 
 
-class TranslateOperation(Operation):
+class _NodeOperation(Operation):
+    """Records the node's transformation before redo so undo can restore it."""
+
+    def __init__(self, node):
+        super().__init__()
+        self.node = node
+        self._before = None
+
+    def redo(self):
+        self._before = self.node.getLocalTransformation()
+        self.apply()
+
+    def undo(self):
+        self.node.setTransformation(self._before)
+
+
+class TranslateOperation(_NodeOperation):
     def __init__(self, node, translation, set_position=False):
-        self.node, self.translation = node, translation
+        super().__init__(node)
+        self.translation, self.set_position = translation, set_position
 
-    def redo(self):
-        self.node.translate(self.translation)
+    def apply(self):
+        if self.set_position:
+            self.node.setPosition(self.translation)
+        else:
+            self.node.translate(self.translation)
 
 
-class RotateOperation(Operation):
+class RotateOperation(_NodeOperation):
     def __init__(self, node, rotation, rotate_around_point=None):
-        self.node, self.rotation = node, rotation
+        super().__init__(node)
+        self.rotation = rotation
 
-    def redo(self):
+    def apply(self):
         self.node.rotate(self.rotation)
 
 
-class ScaleOperation(Operation):
+class ScaleOperation(_NodeOperation):
     def __init__(self, node, scale, set_scale=False, **kwargs):
         assert set_scale, "cura_tools should use set_scale=True"
-        self.node, self.scale = node, scale
+        super().__init__(node)
+        self.scale = scale
 
-    def redo(self):
+    def apply(self):
         self.node.setScale(self.scale)
 
 
 class RemoveSceneNodeOperation(Operation):
     def __init__(self, node):
-        self.node = node
+        super().__init__()
+        self.node, self.parent = node, node.getParent()
 
     def redo(self):
+        self.parent.removeChild(self.node)
+
+    def undo(self):
+        self.parent.addChild(self.node)
+
+
+class AddSceneNodeOperation(Operation):
+    def __init__(self, node, parent):
+        super().__init__()
+        self.node, self.parent = node, parent
+
+    def redo(self):
+        self.parent.addChild(self.node)
+
+    def undo(self):
         self.node.getParent().removeChild(self.node)
+
+
+class SetParentOperation(Operation):
+    def __init__(self, node, parent):
+        super().__init__()
+        self.node, self.parent, self.old = node, parent, None
+
+    def redo(self):
+        self.old = self.node.getParent()
+        self.old.removeChild(self.node)
+        self.parent.addChild(self.node)
+
+    def undo(self):
+        self.parent.removeChild(self.node)
+        self.old.addChild(self.node)
 
 
 class GroupedOperation(Operation):
     def __init__(self):
+        super().__init__()
         self.ops = []
 
     def addOperation(self, op):  # noqa: N802
@@ -245,6 +339,94 @@ class GroupedOperation(Operation):
     def redo(self):
         for op in self.ops:
             op.redo()
+
+    def undo(self):
+        for op in reversed(self.ops):
+            op.undo()
+
+
+class OperationStack:
+    def __init__(self):
+        self.ops = []
+        self.index = 0
+
+    def push(self, op):
+        del self.ops[self.index:]
+        op.redo()
+        self.ops.append(op)
+        self.index = len(self.ops)
+
+    def canUndo(self):  # noqa: N802
+        return self.index > 0
+
+    def canRedo(self):  # noqa: N802
+        return self.index < len(self.ops)
+
+    def undo(self):
+        self.index -= 1
+        self.ops[self.index].undo()
+
+    def redo(self):
+        self.ops[self.index].redo()
+        self.index += 1
+
+
+class SettingOverrideDecorator:
+    pass
+
+
+class SliceableObjectDecorator:
+    pass
+
+
+class BuildPlateDecorator:
+    def __init__(self, plate=0):
+        self.plate = plate
+
+
+class BuiltMesh:
+    def __init__(self, vertices):
+        self.vertices = [[float(c) for c in v] for v in vertices]
+
+    def getFileName(self):  # noqa: N802
+        return None
+
+
+class MeshBuilder:
+    def setVertices(self, vertices):  # noqa: N802
+        self._vertices = vertices
+
+    def setIndices(self, indices):  # noqa: N802
+        self._indices = indices
+
+    def calculateNormals(self):  # noqa: N802
+        pass
+
+    def build(self):
+        return BuiltMesh(self._vertices)
+
+
+class CuraSceneNode(SceneNode):
+    def __init__(self):
+        super().__init__("", half_extents=(0, 0, 0))
+        self._stack = PerObjectStack()  # CuraSceneNode always gets a SettingOverrideDecorator
+
+    def setName(self, name):  # noqa: N802
+        self._name = name
+
+    def setSelectable(self, value):  # noqa: N802
+        pass
+
+    def setCalculateBoundingBox(self, value):  # noqa: N802
+        pass
+
+    def setMeshData(self, mesh):  # noqa: N802
+        self._mesh = mesh
+        xs, ys, zs = zip(*mesh.vertices)
+        self._half = Vector(max(xs), max(ys), max(zs))
+
+    def calculateBoundingBoxMesh(self):  # noqa: N802
+        pass
 
 
 class Selection:
@@ -270,7 +452,7 @@ class Definition:
 SETTINGS = {
     # key: (label, type, unit, default, per_extruder, extra props)
     "layer_height": ("Layer Height", "float", "mm", 0.2, False,
-                     {"minimum_value": 0.001, "maximum_value_warning": 0.32}),
+                     {"minimum_value": 0.001, "maximum_value_warning": 0.32, "settable_per_mesh": False}),
     "infill_sparse_density": ("Infill Density", "float", "%", 20.0, True,
                               {"minimum_value": 0, "maximum_value_warning": 100}),
     "wall_line_count": ("Wall Line Count", "int", "", 2, True, {"minimum_value": 0}),
@@ -292,7 +474,32 @@ SETTINGS = {
     "machine_nozzle_size": ("Nozzle Diameter", "float", "mm", 0.4, True, {}),
     "material_diameter": ("Diameter", "float", "mm", 1.75, True, {}),
     "support": ("Support", "category", "", None, False, {}),
+    "infill_mesh": ("Infill Mesh", "bool", "", False, False, {}),
+    "cutting_mesh": ("Cutting Mesh", "bool", "", False, False, {}),
+    "support_mesh": ("Support Mesh", "bool", "", False, False, {}),
+    "anti_overhang_mesh": ("Anti Overhang Mesh", "bool", "", False, False, {}),
+    "top_bottom_thickness": ("Top/Bottom Thickness", "float", "mm", 0.8, True, {}),
+    "top_thickness": ("Top Thickness", "float", "mm", 0.8, True, {}),
+    "bottom_thickness": ("Bottom Thickness", "float", "mm", 0.8, True, {}),
+    "top_layers": ("Top Layers", "int", "", 4, True, {}),
+    "bottom_layers": ("Bottom Layers", "int", "", 4, True, {}),
+    "wall_thickness": ("Wall Thickness", "float", "mm", 0.8, True, {}),
 }
+
+
+def _validate(value, extra):
+    if "error_when" in extra and value == extra["error_when"]:
+        return ValidatorState.Invalid
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return ValidatorState.Valid
+    for prop, state, low in (("minimum_value", ValidatorState.MinimumError, True),
+                             ("maximum_value", ValidatorState.MaximumError, False),
+                             ("minimum_value_warning", ValidatorState.MinimumWarning, True),
+                             ("maximum_value_warning", ValidatorState.MaximumWarning, False)):
+        limit = extra.get(prop)
+        if limit is not None and ((low and value < limit) or (not low and value > limit)):
+            return state
+    return ValidatorState.Valid
 
 
 class DefinitionContainer:
@@ -346,6 +553,65 @@ class InstanceContainer:
         self.values.clear()
 
 
+class SettingInstance:
+    def __init__(self, definition, container):
+        self.definition, self.container = definition, container
+        self.value = None
+        self.user_state = True
+
+    def setProperty(self, prop, value):  # noqa: N802
+        assert prop == "value"
+        self.value = value
+
+    def resetState(self):  # noqa: N802
+        self.user_state = False
+
+
+class PerObjectContainer:
+    def __init__(self):
+        self.instances = {}
+
+    def getInstance(self, key):  # noqa: N802
+        return self.instances.get(key)
+
+    def addInstance(self, instance):  # noqa: N802
+        self.instances[instance.definition.key] = instance
+
+    def removeInstance(self, key):  # noqa: N802
+        self.instances.pop(key, None)
+
+    def setProperty(self, key, prop, value):  # noqa: N802
+        assert prop == "value" and key in self.instances, "setProperty only works on existing instances"
+        self.instances[key].value = value
+
+    def getProperty(self, key, prop):  # noqa: N802
+        instance = self.instances.get(key)
+        return instance.value if instance is not None and prop == "value" else None
+
+    def findInstances(self):  # noqa: N802
+        return list(self.instances.values())
+
+
+class PerObjectStack:
+    def __init__(self):
+        self.top = PerObjectContainer()
+        self._definitions = DefinitionContainer("per_object", "per object")
+
+    def getTop(self):  # noqa: N802
+        return self.top
+
+    def getSettingDefinition(self, key):  # noqa: N802
+        found = self._definitions.findDefinitions(key=key)
+        return found[0] if found else None
+
+    def getProperty(self, key, prop):  # noqa: N802
+        if prop == "value" and self.top.getInstance(key) is not None:
+            return self.top.getProperty(key, "value")
+        if prop == "validationState":
+            return _validate(self.getProperty(key, "value"), SETTINGS[key][5])
+        return _ENV.global_stack.extruderList[0].getProperty(key, prop)
+
+
 class MetaContainer(InstanceContainer):
     def __init__(self, id_, name, meta):
         super().__init__(id_, name)
@@ -365,7 +631,7 @@ class Stack:
         self._position = position
         self.extruderList = []
         self.isEnabled = True
-        self.material = MetaContainer("generic_pla", "Generic PLA",
+        self.material = MetaContainer("generic_pla_175", "Generic PLA",
                                       {"brand": "Generic", "material": "PLA", "color_code": "#ffc924",
                                        "base_file": "generic_pla"})
         self.variant = MetaContainer("v04", "0.4mm Nozzle", {"name": "0.4mm Nozzle"})
@@ -384,19 +650,10 @@ class Stack:
         return default
 
     def _validate(self, key, extra):
-        value = self.getProperty(key, "value")
-        if "error_when" in extra and value == extra["error_when"]:
-            return ValidatorState.Invalid
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            return ValidatorState.Valid
-        for prop, state, low in (("minimum_value", ValidatorState.MinimumError, True),
-                                 ("maximum_value", ValidatorState.MaximumError, False),
-                                 ("minimum_value_warning", ValidatorState.MinimumWarning, True),
-                                 ("maximum_value_warning", ValidatorState.MaximumWarning, False)):
-            limit = extra.get(prop)
-            if limit is not None and ((low and value < limit) or (not low and value > limit)):
-                return state
-        return ValidatorState.Valid
+        return _validate(self.getProperty(key, "value"), extra)
+
+    def getApproximateMaterialDiameter(self):  # noqa: N802
+        return round(self.getProperty("material_diameter", "value"))
 
     def getErrorKeys(self):  # noqa: N802
         return list(self.error_keys)
@@ -423,6 +680,8 @@ class Stack:
             return True
         if prop == "limit_to_extruder":
             return "-1"
+        if prop == "settable_per_mesh":
+            return extra.get("settable_per_mesh", True)
         if prop == "validationState":
             return self._validate(key, extra)
         return extra.get(prop)
@@ -482,6 +741,7 @@ class Backend:
         self._env = env
         self._backend_state = BackendState.NotStarted
         self._error_message = None
+        self._process_layers_job = None
         self.backendStateChange = Signal()
         self.force_slice_calls = 0
         self.slice_delay = 0.05
@@ -675,6 +935,7 @@ class MachineManager:
         self.activeIntentCategory = "default"
         self.isActiveQualitySupported = True
         self.set_quality_calls = []
+        self.material_calls = []
 
     @property
     def activeQualityOrQualityChangesName(self):  # noqa: N802
@@ -682,7 +943,8 @@ class MachineManager:
 
     @property
     def activeQualityLayerHeight(self):  # noqa: N802
-        return self._env.global_stack.getProperty("layer_height", "value")
+        # Like Cura: the profile's layer height, ignoring the user's override.
+        return ContainerTree.getInstance().groups[self.activeQualityType].layer_height
 
     def setQualityGroup(self, group, no_dialog=False):  # noqa: N802
         assert no_dialog, "must not show the keep/discard dialog"
@@ -691,6 +953,36 @@ class MachineManager:
 
     def setQualityChangesGroup(self, group, no_dialog=False):  # noqa: N802
         assert no_dialog
+
+    blurSettings = Signal()
+
+    def _getContainerChangedSignals(self):  # noqa: N802
+        return []
+
+    def setMaterial(self, position, node):  # noqa: N802
+        raise AssertionError("public setMaterial can show the keep/discard dialog")
+
+    def setVariant(self, position, node):  # noqa: N802
+        raise AssertionError("public setVariant can show the keep/discard dialog")
+
+    def _setMaterial(self, position, node):  # noqa: N802
+        meta = MATERIALS[node.container_id]
+        ext = self._env.global_stack.extruderList[int(position)]
+        ext.material = MetaContainer(node.container_id, meta["name"], dict(meta))
+        self.material_calls.append((position, meta["base_file"]))
+
+    def _updateQualityWithMaterial(self):  # noqa: N802
+        pass
+
+    def _setVariantNode(self, position, variant):  # noqa: N802
+        ext = self._env.global_stack.extruderList[int(position)]
+        ext.variant = MetaContainer(variant.variant_name, variant.variant_name, {"name": variant.variant_name})
+
+    def updateMaterialWithVariant(self, position):  # noqa: N802
+        ext = self._env.global_stack.extruderList[int(position)]
+        variant = ContainerTree.getInstance().machines["fake_printer"].variants[ext.variant.getName()]
+        if ext.material.getMetaDataEntry("base_file") not in variant.materials:
+            self._setMaterial(position, variant.materials["generic_pla"])
 
     def setActiveMachine(self, stack_id):  # noqa: N802
         for stack in self._env.machines:
@@ -709,6 +1001,31 @@ class QualityNode:
         self.intents = {"%s_%s" % (quality_type, c): IntentNode(c) for c in intents}
 
 
+MATERIALS = {
+    # container id: metadata (approximate_diameter as Cura stores it)
+    "generic_pla_175": {"base_file": "generic_pla", "name": "Generic PLA", "brand": "Generic", "material": "PLA",
+                        "color_name": "Generic", "approximate_diameter": "2"},
+    "generic_petg_175": {"base_file": "generic_petg", "name": "Generic PETG", "brand": "Generic", "material": "PETG",
+                         "color_name": "Generic", "approximate_diameter": "2"},
+    "inland_pla_175": {"base_file": "inland_pla", "name": "Inland 3d PLA", "brand": "Custom", "material": "PLA",
+                       "color_name": "Yellow", "approximate_diameter": "2"},
+    "generic_pla_285": {"base_file": "generic_pla_285", "name": "Generic PLA 2.85", "brand": "Generic",
+                        "material": "PLA", "color_name": "Generic", "approximate_diameter": "3"},
+}
+
+
+class MaterialNode:
+    def __init__(self, container_id, qualities=None):
+        self.container_id = container_id
+        self.qualities = qualities or {}
+
+
+class VariantNode:
+    def __init__(self, name, materials):
+        self.variant_name = name
+        self.materials = materials
+
+
 class ContainerTree:
     _instance = None
 
@@ -720,9 +1037,12 @@ class ContainerTree:
         }
         qualities = {"q_draft": QualityNode("draft", ["engineering"]), "q_normal": QualityNode("normal", ["visual"]),
                      "q_fine": QualityNode("fine", [])}
-        material = types.SimpleNamespace(qualities=qualities)
-        variant = types.SimpleNamespace(materials={"generic_pla": material})
-        self.machines = {"fake_printer": types.SimpleNamespace(variants={"0.4mm Nozzle": variant})}
+        all_materials = {meta["base_file"]: MaterialNode(cid, qualities if meta["base_file"] == "generic_pla" else None)
+                         for cid, meta in MATERIALS.items()}
+        small = VariantNode("0.4mm Nozzle", all_materials)
+        large = VariantNode("0.6mm Nozzle", {k: v for k, v in all_materials.items() if k != "inland_pla"})
+        self.machines = {"fake_printer": types.SimpleNamespace(
+            has_variants=True, variants={"0.4mm Nozzle": small, "0.6mm Nozzle": large})}
 
     @classmethod
     def getInstance(cls):  # noqa: N802
@@ -780,6 +1100,10 @@ class ContainerRegistry:
     def findContainers(self, **kwargs):  # noqa: N802
         return [kwargs.get("id")]
 
+    def findInstanceContainersMetadata(self, **kwargs):  # noqa: N802
+        meta = MATERIALS.get(kwargs.get("id"))
+        return [dict(meta, id=kwargs["id"])] if meta else []
+
 
 class ExtruderManager:
     _instance = None
@@ -806,6 +1130,197 @@ class BuildVolume:
                              or bbox.front > hd + 1e-6 or bbox.top > h + 1e-6)
 
 
+class Stage:
+    def __init__(self, name):
+        self.name = name
+
+    def getPluginId(self):  # noqa: N802
+        return self.name
+
+
+class SimulationView:
+    def __init__(self):
+        self._max_layers = 0
+        self.layer = None
+        self.minimum = None
+
+    def getPluginId(self):  # noqa: N802
+        return "SimulationView"
+
+    def getMaxLayers(self):  # noqa: N802
+        return self._max_layers
+
+    def setLayer(self, value):  # noqa: N802
+        self.layer = value
+
+    def setMinimumLayer(self, value):  # noqa: N802
+        self.minimum = value
+
+    def getCurrentLayerHeight(self):  # noqa: N802
+        return 0.2 * (self.layer + 1)
+
+
+class Controller:
+    def __init__(self, app):
+        self._app = app
+        self.stage = Stage("PrepareStage")
+        self.view = types.SimpleNamespace(getPluginId=lambda: "SolidView")
+        self.simulation = SimulationView()
+        self.camera_calls = []
+        self.stage_history = []
+
+    def getScene(self):  # noqa: N802
+        return self._app.scene
+
+    def getActiveStage(self):  # noqa: N802
+        return self.stage
+
+    def getActiveView(self):  # noqa: N802
+        return self.view
+
+    def setActiveStage(self, name):  # noqa: N802
+        self.stage_history.append(name)
+        self.stage = Stage(name)
+        if name == "PreviewStage":
+            self.view = self.simulation
+            backend = self._app.backend
+            backend._process_layers_job = object()  # layers are processed in the background first
+
+            def done():
+                self.simulation._max_layers = 49  # 50 layers, 0-based like SimulationView
+                backend._process_layers_job = None
+
+            threading.Timer(0.3, lambda: self._app.callLater(done)).start()
+        else:
+            self.view = types.SimpleNamespace(getPluginId=lambda: "SolidView")
+
+    def setCameraRotation(self, coordinate, angle):  # noqa: N802
+        self.camera_calls.append((coordinate, angle))
+
+
+class ConnectionState(enum.IntEnum):
+    Closed = 0
+    Connecting = 1
+    Connected = 2
+    Busy = 3
+    Error = 4
+
+
+class WriteRequestFailedError(Exception):
+    pass
+
+
+class UserCanceledError(WriteRequestFailedError):
+    pass
+
+
+class PermissionDeniedError(WriteRequestFailedError):
+    pass
+
+
+class DeviceBusyError(WriteRequestFailedError):
+    pass
+
+
+class OutputDevice:
+    def __init__(self, device_id, name):
+        self._id, self._name = device_id, name
+
+    def getId(self):  # noqa: N802
+        return self._id
+
+    def getName(self):  # noqa: N802
+        return self._name
+
+
+class PrinterOutputDevice(OutputDevice):
+    pass
+
+
+class LocalFileOutputDevice(OutputDevice):
+    """Not a printer: must not show up in get_printer_status."""
+
+    def __init__(self):
+        super().__init__("local_file", "Local File")
+
+
+class ExtruderOutputModel:
+    def __init__(self):
+        self.hotendTemperature = 24.5
+        self.targetHotendTemperature = 0.0
+
+
+class PrintJobOutputModel:
+    def __init__(self, name):
+        self.name, self.state = name, "printing"
+        self.timeElapsed, self.timeTotal = 600, 2400
+
+    @property
+    def progress(self):
+        return self.timeElapsed / self.timeTotal
+
+
+class PrinterOutputModel:
+    def __init__(self):
+        self.name = "Ender"
+        self.state = "idle"
+        self.bedTemperature, self.targetBedTemperature = 23.0, 0.0
+        self.extruders = [ExtruderOutputModel()]
+        self.activePrintJob = None
+
+
+class OctoPrintOutputDevice(PrinterOutputDevice):
+    """Mimics the OctoPrint Connection plugin's device: upload progress message, error message, upload options."""
+
+    def __init__(self, env):
+        super().__init__("octoprint_ender", "Ender")
+        self._env = env
+        self._api_key = b"SECRET-API-KEY-1234"  # must never appear in any tool output
+        self.connectionState = ConnectionState.Connected
+        self.connectionText = "Connected to OctoPrint on ender.home.arpa"
+        self.address = "ender.home.arpa"
+        self.octoPrintVersion = "1.10.2"
+        self.printerName = "Ender-3 S1"
+        self.confirmUploadOptions = False
+        self._upload_options = types.SimpleNamespace(autoPrint=True)
+        self._progress_message = None
+        self._error_message = None
+        self._waiting_for_printer = False
+        self.printers = [PrinterOutputModel()]
+        self.requests = []
+
+    @property
+    def activePrinter(self):  # noqa: N802
+        return self.printers[0] if self.printers else None
+
+    def requestWrite(self, nodes, file_name=None, limit_mimetypes=False, file_handler=None, **kwargs):  # noqa: N802
+        assert threading.current_thread() is self._env.main_thread
+        self.requests.append({"nodes": nodes, "file_name": file_name, "kwargs": kwargs})
+        if self.confirmUploadOptions:
+            return  # the plugin shows its upload options dialog and waits for the user
+        printer = self.activePrinter
+        if printer.state not in ("idle", ""):
+            self._error_message = FakeMessage("OctoPrint is busy. Unable to start a new job.")
+            return
+        self._progress_message = object()  # "Sending data to OctoPrint..."
+
+        def finished():
+            self._progress_message = None
+            if self._upload_options.autoPrint:
+                printer.state = "printing"
+                printer.activePrintJob = PrintJobOutputModel(file_name)
+
+        threading.Timer(0.3, lambda: self._env.app.callLater(finished)).start()
+
+
+class OutputDeviceManager:
+    def __init__(self, devices):
+        self.devices = devices
+
+    def getOutputDevices(self):  # noqa: N802
+        return list(self.devices)
+
+
 class MeshFileHandler:
     def getReaderForFile(self, path):  # noqa: N802
         return object() if path.lower().endswith((".stl", ".obj", ".3mf")) else None
@@ -817,6 +1332,7 @@ class MeshFileHandler:
 class Scene:
     def __init__(self):
         self._root = SceneNode("root", sliceable=False)
+        self.sceneChanged = Signal()
 
     def getRoot(self):  # noqa: N802
         return self._root
@@ -837,6 +1353,9 @@ class CuraApplication:
         self._non_sliceable_extensions = [".gcode", ".g", ".gz", ".ufp"]
         self.read_files = []
         self.load_delay = 0.05
+        self.operation_stack = OperationStack()
+        self.controller = Controller(self)
+        self.output_devices = OutputDeviceManager([LocalFileOutputDevice(), OctoPrintOutputDevice(env)])
 
     @classmethod
     def getInstance(cls):  # noqa: N802
@@ -852,7 +1371,13 @@ class CuraApplication:
         return self.backend
 
     def getController(self):  # noqa: N802
-        return types.SimpleNamespace(getScene=lambda: self.scene)
+        return self.controller
+
+    def getOperationStack(self):  # noqa: N802
+        return self.operation_stack
+
+    def getOutputDeviceManager(self):  # noqa: N802
+        return self.output_devices
 
     def getMultiBuildPlateModel(self):  # noqa: N802
         return types.SimpleNamespace(activeBuildPlate=0)
@@ -953,6 +1478,11 @@ class FakeCura:
 _ENV = None
 
 
+@contextlib.contextmanager
+def _postpone_signals(*signals, **kwargs):
+    yield
+
+
 def _module(name, **attrs):
     module = sys.modules.get(name)
     if module is None:
@@ -977,6 +1507,22 @@ def install():
     _module("UM.Logger", Logger=Logger)
     _module("UM.Math.Quaternion", Quaternion=Quaternion)
     _module("UM.Math.Vector", Vector=Vector)
+    _module("UM.Mesh.MeshBuilder", MeshBuilder=MeshBuilder)
+    _module("UM.OutputDevice.OutputDeviceError", WriteRequestFailedError=WriteRequestFailedError,
+            UserCanceledError=UserCanceledError, PermissionDeniedError=PermissionDeniedError,
+            DeviceBusyError=DeviceBusyError)
+    _module("cura.PrinterOutput.PrinterOutputDevice", PrinterOutputDevice=PrinterOutputDevice,
+            ConnectionState=ConnectionState)
+    _module("UM.Operations.AddSceneNodeOperation", AddSceneNodeOperation=AddSceneNodeOperation)
+    _module("UM.Operations.Operation", Operation=Operation)
+    _module("UM.Settings.SettingInstance", SettingInstance=SettingInstance)
+    _module("UM.Signal", postponeSignals=_postpone_signals,
+            CompressTechnique=types.SimpleNamespace(CompressPerParameterValue=1))
+    _module("cura.Operations.SetParentOperation", SetParentOperation=SetParentOperation)
+    _module("cura.Scene.BuildPlateDecorator", BuildPlateDecorator=BuildPlateDecorator)
+    _module("cura.Scene.CuraSceneNode", CuraSceneNode=CuraSceneNode)
+    _module("cura.Scene.SliceableObjectDecorator", SliceableObjectDecorator=SliceableObjectDecorator)
+    _module("cura.Settings.SettingOverrideDecorator", SettingOverrideDecorator=SettingOverrideDecorator)
     _module("UM.Mesh.MeshWriter", MeshWriter=types.SimpleNamespace(OutputMode=types.SimpleNamespace(TextMode=1)))
     _module("UM.Operations.GroupedOperation", GroupedOperation=GroupedOperation)
     _module("UM.Operations.RemoveSceneNodeOperation", RemoveSceneNodeOperation=RemoveSceneNodeOperation)

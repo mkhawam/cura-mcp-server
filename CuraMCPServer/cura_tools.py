@@ -20,21 +20,32 @@ from UM.Backend.Backend import BackendState
 from UM.Logger import Logger
 from UM.Math.Quaternion import Quaternion
 from UM.Math.Vector import Vector
+from UM.Mesh.MeshBuilder import MeshBuilder
 from UM.Mesh.MeshWriter import MeshWriter
+from UM.OutputDevice import OutputDeviceError
+from UM.Operations.AddSceneNodeOperation import AddSceneNodeOperation
 from UM.Operations.GroupedOperation import GroupedOperation
+from UM.Operations.Operation import Operation
 from UM.Operations.RemoveSceneNodeOperation import RemoveSceneNodeOperation
 from UM.Operations.RotateOperation import RotateOperation
 from UM.Operations.ScaleOperation import ScaleOperation
 from UM.Operations.TranslateOperation import TranslateOperation
 from UM.PluginRegistry import PluginRegistry
-from UM.Scene.Iterator.DepthFirstIterator import DepthFirstIterator
 from UM.Scene.Selection import Selection
 from UM.Settings.ContainerRegistry import ContainerRegistry
+from UM.Settings.SettingInstance import SettingInstance
+from UM.Signal import CompressTechnique, postponeSignals
 
 from cura.CuraApplication import CuraApplication
 from cura.Machines.ContainerTree import ContainerTree
+from cura.Operations.SetParentOperation import SetParentOperation
+from cura.PrinterOutput.PrinterOutputDevice import ConnectionState, PrinterOutputDevice
+from cura.Scene.BuildPlateDecorator import BuildPlateDecorator
+from cura.Scene.CuraSceneNode import CuraSceneNode
+from cura.Scene.SliceableObjectDecorator import SliceableObjectDecorator
 from cura.Settings.ExtruderManager import ExtruderManager
 from cura.Settings.IntentManager import IntentManager
+from cura.Settings.SettingOverrideDecorator import SettingOverrideDecorator
 from cura.Snapshot import Snapshot
 
 from .mcp_protocol import ToolCallError
@@ -45,6 +56,56 @@ TERMINAL_STATES = (int(BackendState.Done), int(BackendState.Error), int(BackendS
 
 # Printer axis -> scene (Y-up) axis. printer (x, y, z) == scene (x, -z, y).
 ROTATION_AXES = {"x": Vector(1, 0, 0), "y": Vector(0, 0, -1), "z": Vector(0, 1, 0)}
+
+# Cura's View menu (resources/qml/Actions.qml): preset -> Controller.setCameraRotation arguments.
+CAMERA_PRESETS = {"3d": ("3d", 0), "front": ("home", 0), "top": ("y", 90), "bottom": ("y", -90),
+                  "left": ("x", 90), "right": ("x", -90)}
+
+# Per-object mesh types (PerObjectSettingsTool.setMeshType); "normal" means none of them.
+MESH_TYPE_KEYS = ["infill_mesh", "cutting_mesh", "support_mesh", "anti_overhang_mesh"]
+# Defaults the Per Model Settings tool gives an infill mesh so it adds no walls or skin of its own.
+INFILL_MESH_DEFAULTS = {
+    "top_bottom_thickness": 0,
+    "top_thickness": "=top_bottom_thickness",
+    "bottom_thickness": "=top_bottom_thickness",
+    "top_layers": "=0 if infill_sparse_density == 100 else math.ceil(round(top_thickness / "
+                  "resolveOrValue('layer_height'), 4))",
+    "bottom_layers": "=0 if infill_sparse_density == 100 else math.ceil(round(bottom_thickness / "
+                     "resolveOrValue('layer_height'), 4))",
+    "wall_thickness": 0,
+    "wall_line_count": "=max(1, round((wall_thickness - wall_line_width_0) / wall_line_width_x) + 1) if "
+                       "wall_thickness != 0 else 0",
+}
+
+
+class _RecenterOperation(Operation):
+    """Undoable step that moves a node's bounding-box centre back to ``center`` (scene x/z) and,
+    optionally, drops it onto the plate. The offset is computed at redo time, so it can sit in a
+    GroupedOperation after a rotate/scale and the whole tool call is a single Ctrl+Z."""
+
+    def __init__(self, node, center, drop=True):
+        super().__init__()
+        self._node = node
+        self._center = center
+        self._drop = drop
+        self._old_transformation = None
+
+    def redo(self):
+        self._old_transformation = self._node.getLocalTransformation()
+        bbox = self._node.getBoundingBox()
+        if bbox is None:
+            return
+        now = bbox.center
+        delta = Vector(self._center.x - now.x, -bbox.bottom if self._drop else 0.0, self._center.z - now.z)
+        if abs(delta.x) > 1e-5 or abs(delta.y) > 1e-5 or abs(delta.z) > 1e-5:
+            self._node.translate(delta, CuraSceneNode.TransformSpace.World)
+
+    def undo(self):
+        if self._old_transformation is not None:
+            self._node.setTransformation(self._old_transformation)
+
+    def mergeWith(self, other):  # noqa: N802 - Uranium API
+        return False
 
 
 class _Raw:
@@ -191,22 +252,39 @@ class CuraTools:
         return int(state) if state is not None else 0
 
     def _top_level_nodes(self):
+        """Objects on the plate: sliceable meshes and groups directly under the scene root."""
         app = self._app()
         root = app.getController().getScene().getRoot()
         active_plate = app.getMultiBuildPlateModel().activeBuildPlate
         nodes = []
-        for node in DepthFirstIterator(root):
+        for node in root.getChildren():
             if not (node.callDecoration("isSliceable") or node.callDecoration("isGroup")):
-                continue
-            parent = node.getParent()
-            if parent is not None and parent.callDecoration("isGroup"):
                 continue
             plate = node.callDecoration("getBuildPlateNumber")
             if plate is not None and plate >= 0 and plate != active_plate:
                 continue
             nodes.append(node)
-        self._assign_ids(nodes)
+        attachments = [child for node in nodes for child in self._attachments(node)]
+        self._assign_ids(nodes + attachments)
         return nodes
+
+    @staticmethod
+    def _attachments(node):
+        """Support blockers / modifier meshes parented to a (non-group) object, as Cura's tools create them."""
+        if node.callDecoration("isGroup"):
+            return []
+        return [child for child in node.getChildren() if child.callDecoration("isSliceable")]
+
+    @staticmethod
+    def _mesh_type(node):
+        stack = node.callDecoration("getStack")
+        if not stack:
+            return "normal"
+        top = stack.getTop()
+        for key in MESH_TYPE_KEYS:
+            if top.getInstance(key) is not None and top.getProperty(key, "value"):
+                return key
+        return "normal"
 
     def _assign_ids(self, nodes):
         with self._ids_lock:
@@ -222,10 +300,16 @@ class CuraTools:
                 self._id_owner[mcp_id] = id(node)
                 seen.add(mcp_id)
 
-    def _find_node(self, obj_id):
+    def _find_node(self, obj_id, allow_attachments=False):
         for node in self._top_level_nodes():
             if node._mcp_id == obj_id:
                 return node
+            for child in self._attachments(node):
+                if child._mcp_id == obj_id:
+                    if allow_attachments:
+                        return child
+                    raise ToolCallError("Object %s is a support blocker/modifier attached to object %s; this tool "
+                                        "works on whole objects." % (obj_id, node._mcp_id))
         raise ToolCallError("No object with id %s. Call list_objects to see the current ids." % obj_id)
 
     def _update_bounds(self):
@@ -234,9 +318,9 @@ class CuraTools:
         except Exception:
             Logger.logException("w", "MCP: updateNodeBoundaryCheck failed")
 
-    def _describe(self, node):
+    def _describe(self, node, brief=False):
         info = {"id": node._mcp_id, "name": node.getName()}
-        bbox = node.getBoundingBox()
+        bbox = node.getBoundingBox()  # world space, so attachments report absolute printer coordinates too
         if bbox is not None and (not hasattr(bbox, "isValid") or bbox.isValid()):
             center = bbox.center
             info["position"] = {"x": _r(center.x), "y": _r(-center.z), "z": _r(bbox.bottom)}
@@ -259,11 +343,36 @@ class CuraTools:
         if node.callDecoration("isGroup"):
             info["group"] = True
             info["children"] = len(node.getChildren())
-        mesh = node.getMeshData()
-        file_name = mesh.getFileName() if mesh is not None and hasattr(mesh, "getFileName") else None
-        if file_name:
-            info["file"] = file_name
+        mesh_type = self._mesh_type(node)
+        if mesh_type != "normal":
+            info["mesh_type"] = mesh_type
+        overrides = self._object_overrides(node)
+        if overrides:
+            info["per_object_settings"] = sorted(overrides)
+        if not brief:
+            mesh = node.getMeshData()
+            file_name = mesh.getFileName() if mesh is not None and hasattr(mesh, "getFileName") else None
+            if file_name:
+                info["file"] = file_name
+            attached = [self._describe(child, brief=True) for child in self._attachments(node)]
+            if attached:
+                info["attachments"] = attached
         return info
+
+    @staticmethod
+    def _object_overrides(node):
+        """Per-object setting overrides {key: raw value}, excluding the mesh-type flags."""
+        stack = node.callDecoration("getStack")
+        if not stack:
+            return {}
+        top = stack.getTop()
+        result = {}
+        for instance in top.findInstances():
+            key = instance.definition.key
+            if key in MESH_TYPE_KEYS:
+                continue
+            result[key] = top.getProperty(key, "value")
+        return result
 
     # ============================================================ read-only
     def _tool_get_status(self, args):
@@ -304,8 +413,11 @@ class CuraTools:
                 "intent": machine_manager.activeIntentCategory,
                 "supported": machine_manager.isActiveQualitySupported,
             }
+            # activeQualityLayerHeight skips the user-changes container, so it is the profile's value;
+            # report the effective one too, or a user override looks like it isn't applied.
+            quality["layer_height"] = stack.getProperty("layer_height", "value")
             try:
-                quality["layer_height"] = machine_manager.activeQualityLayerHeight
+                quality["profile_layer_height"] = machine_manager.activeQualityLayerHeight
             except Exception:
                 pass
             if stack.qualityChanges.getId() != "empty_quality_changes":
@@ -962,18 +1074,13 @@ class CuraTools:
         obj_id = args.get("id")
 
         def run():
-            node = self._find_node(obj_id)
+            node = self._find_node(obj_id, allow_attachments=True)
             name = node.getName()
             if Selection.isSelected(node):
                 Selection.remove(node)
             RemoveSceneNodeOperation(node).push()
             return {"deleted": {"id": obj_id, "name": name}}
         return self._main.run(run)
-
-    def _drop_to_plate(self, node):
-        bbox = node.getBoundingBox()
-        if bbox is not None and abs(bbox.bottom) > 1e-4:
-            TranslateOperation(node, Vector(0, -bbox.bottom, 0)).push()
 
     def _tool_move_object(self, args):
         obj_id = args.get("id")
@@ -983,7 +1090,8 @@ class CuraTools:
             raise ToolCallError("Give at least one of x, y, z.")
 
         def run():
-            node = self._find_node(obj_id)
+            node = self._find_node(obj_id, allow_attachments=True)
+            is_attachment = node.getParent() is not self._app().getController().getScene().getRoot()
             bbox = node.getBoundingBox()
             if bbox is None:
                 raise ToolCallError("Object %s has no bounding box yet; try again." % obj_id)
@@ -999,7 +1107,7 @@ class CuraTools:
             TranslateOperation(node, delta).push()
             self._update_bounds()
             target_z = (bbox.bottom + (z or 0.0)) if relative else z
-            lifted = bool(target_z and target_z > 1e-3
+            lifted = bool(not is_attachment and target_z and target_z > 1e-3
                           and self._app().getPreferences().getValue("physics/automatic_drop_down"))
             return self._describe(node), lifted
 
@@ -1014,17 +1122,6 @@ class CuraTools:
                                   "models to the build plate' preference is on.")
         return result
 
-    def _recenter(self, node, center):
-        """Move node so its bounding-box centre is back at center in x/y (scene x/z), then drop it to the plate."""
-        bbox = node.getBoundingBox()
-        if bbox is None:
-            return
-        now = bbox.center
-        dx, dz = center.x - now.x, center.z - now.z
-        if abs(dx) > 1e-4 or abs(dz) > 1e-4:
-            TranslateOperation(node, Vector(dx, 0, dz)).push()
-        self._drop_to_plate(node)
-
     def _tool_rotate_object(self, args):
         obj_id = args.get("id")
         angles = [(axis, args.get(axis)) for axis in ("x", "y", "z") if args.get(axis)]
@@ -1035,13 +1132,13 @@ class CuraTools:
         def run():
             node = self._find_node(obj_id)
             bbox = node.getBoundingBox()
-            operation = GroupedOperation()
+            operation = GroupedOperation()  # one Ctrl+Z undoes the whole call
             for axis, degrees in angles:
                 rotation = Quaternion.fromAngleAxis(math.radians(float(degrees)), ROTATION_AXES[axis])
                 operation.addOperation(RotateOperation(node, rotation, rotate_around_point=node.getPosition()))
+            if bbox is not None:
+                operation.addOperation(_RecenterOperation(node, bbox.center, drop=drop))  # rotate in place
             operation.push()
-            if drop and bbox is not None:
-                self._recenter(node, bbox.center)  # rotate in place, then rest on the plate
             self._update_bounds()
             return {"object": self._describe(node)}
         return self._main.run(run)
@@ -1090,12 +1187,12 @@ class CuraTools:
                     ratios = {"x": r, "y": r, "z": r}
                 new = Vector(current.x * ratios.get("x", 1.0), current.y * ratios.get("z", 1.0),
                              current.z * ratios.get("y", 1.0))
-            ScaleOperation(node, new, set_scale=True).push()
+            operation = GroupedOperation()  # one Ctrl+Z undoes the whole call
+            operation.addOperation(ScaleOperation(node, new, set_scale=True))
             # setScale in world space also scales the node's position; keep the object where it was.
-            if original_bbox is not None:
-                self._recenter(node, original_bbox.center)
-            else:
-                self._drop_to_plate(node)
+            center = original_bbox.center if original_bbox is not None else node.getPosition()
+            operation.addOperation(_RecenterOperation(node, center, drop=True))
+            operation.push()
             self._update_bounds()
             return {"object": self._describe(node)}
         return self._main.run(run)
@@ -1106,6 +1203,771 @@ class CuraTools:
             self._update_bounds()
             return {"objects": [self._describe(node) for node in self._top_level_nodes()]}
         return self._main.run(run, timeout=120)
+
+    # ===================================================== undo / redo
+    def _undo_redo(self, args, redo):
+        steps = int(args.get("steps", 1))
+
+        def run():
+            stack = self._app().getOperationStack()
+            done = 0
+            for _ in range(steps):
+                if not (stack.canRedo() if redo else stack.canUndo()):
+                    break
+                stack.redo() if redo else stack.undo()
+                done += 1
+            self._update_bounds()
+            result = {"redone" if redo else "undone": done,
+                      "objects": [self._describe(node) for node in self._top_level_nodes()]}
+            if done < steps:
+                result["note"] = "Nothing more to %s." % ("redo" if redo else "undo")
+            return result
+        return self._main.run(run)
+
+    def _tool_undo(self, args):
+        return self._undo_redo(args, redo=False)
+
+    def _tool_redo(self, args):
+        return self._undo_redo(args, redo=True)
+
+    # ============================================== materials and nozzles
+    def _extruder(self, stack, extruder):
+        extruders = stack.extruderList
+        if extruder is None:
+            index = ExtruderManager.getInstance().activeExtruderIndex
+        elif isinstance(extruder, bool) or not isinstance(extruder, int):
+            raise ToolCallError("extruder must be an integer index")
+        else:
+            index = extruder
+        if not 0 <= index < len(extruders):
+            raise ToolCallError("Extruder %s does not exist; this printer has %d extruder(s)." % (index, len(extruders)))
+        return index, extruders[index]
+
+    def _machine_node(self, stack):
+        try:
+            return ContainerTree.getInstance().machines[stack.definition.getId()]
+        except KeyError:
+            raise ToolCallError("Cura has not finished loading the profiles for this printer; try again shortly.")
+
+    def _materials_for(self, stack, ext):
+        """[(base_file, MaterialNode, metadata)] Cura offers for this extruder's nozzle and filament diameter."""
+        variant_node = self._machine_node(stack).variants.get(ext.variant.getName())
+        if variant_node is None:
+            raise ToolCallError("No material list for nozzle %r." % ext.variant.getName())
+        try:
+            diameter = int(round(float(ext.getApproximateMaterialDiameter())))
+        except Exception:
+            diameter = None
+        registry = ContainerRegistry.getInstance()
+        result = []
+        for base_file, node in variant_node.materials.items():
+            if base_file == "empty_material":
+                continue
+            found = registry.findInstanceContainersMetadata(id=node.container_id)
+            if not found:
+                continue
+            meta = found[0]
+            try:
+                if diameter is not None and int(round(float(meta.get("approximate_diameter", diameter)))) != diameter:
+                    continue
+            except (TypeError, ValueError):
+                pass
+            result.append((base_file, node, meta))
+        return result
+
+    @staticmethod
+    def _material_info(base_file, meta, active_base_file):
+        info = {
+            "id": base_file,
+            "name": meta.get("name", base_file),
+            "brand": meta.get("brand"),
+            "type": meta.get("material"),
+            "color": meta.get("color_name"),
+        }
+        if base_file == active_base_file:
+            info["active"] = True
+        return info
+
+    def _tool_list_materials(self, args):
+        query = str(args.get("query") or "").lower().split()
+        brand = str(args.get("brand") or "").lower()
+        mat_type = str(args.get("type") or "").lower()
+        limit = int(args.get("limit", 40))
+
+        def run():
+            stack = self._global_stack()
+            index, ext = self._extruder(stack, args.get("extruder"))
+            active = ext.material.getMetaDataEntry("base_file")
+            matches = []
+            for base_file, _node, meta in self._materials_for(stack, ext):
+                haystack = " ".join(str(meta.get(k, "")) for k in ("name", "brand", "material", "color_name")).lower()
+                haystack += " " + base_file.lower()
+                if brand and brand != str(meta.get("brand", "")).lower():
+                    continue
+                if mat_type and mat_type != str(meta.get("material", "")).lower():
+                    continue
+                if query and not all(token in haystack for token in query):
+                    continue
+                matches.append(self._material_info(base_file, meta, active))
+            matches.sort(key=lambda m: (not m.get("active", False), str(m["brand"]).lower(), str(m["name"]).lower()))
+            machine_node = self._machine_node(stack)
+            return {
+                "extruder": index,
+                "nozzle": ext.variant.getName(),
+                "available_nozzles": sorted(machine_node.variants) if machine_node.has_variants else [],
+                "active_material": {"id": active, "name": ext.material.getName()},
+                "materials": matches[:limit],
+                "total_matches": len(matches),
+            }
+        return self._main.run(run)
+
+    def _apply_without_dialog(self, apply_private, apply_public):
+        """Run MachineManager's internals like its public setters, minus the keep/discard dialog."""
+        machine_manager = self._app().getMachineManager()
+        try:
+            signals = machine_manager._getContainerChangedSignals()
+        except AttributeError:
+            signals = None
+        if signals is None:
+            apply_public(machine_manager)
+            return
+        machine_manager.blurSettings.emit()
+        with postponeSignals(*signals, compress=CompressTechnique.CompressPerParameterValue):
+            apply_private(machine_manager)
+
+    def _quality_summary(self, stack):
+        machine_manager = self._app().getMachineManager()
+        return {"quality_type": machine_manager.activeQualityType,
+                "name": machine_manager.activeQualityOrQualityChangesName,
+                "supported": machine_manager.isActiveQualitySupported,
+                "layer_height": stack.getProperty("layer_height", "value")}
+
+    def _tool_set_material(self, args):
+        wanted = str(args.get("material", "")).strip()
+        if not wanted:
+            raise ToolCallError("material must not be empty")
+
+        def run():
+            stack = self._global_stack()
+            index, ext = self._extruder(stack, args.get("extruder"))
+            candidates = self._materials_for(stack, ext)
+            low = wanted.lower()
+            match = [c for c in candidates if c[0] == wanted or c[1].container_id == wanted]
+            if not match:
+                match = [c for c in candidates if str(c[2].get("name", "")).lower() == low
+                         or ("%s %s" % (c[2].get("brand", ""), c[2].get("name", ""))).lower() == low]
+            if not match:
+                tokens = low.split()
+                match = [c for c in candidates if all(
+                    t in " ".join([c[0], str(c[2].get("name", "")), str(c[2].get("brand", ""))]).lower()
+                    for t in tokens)]
+            if not match:
+                raise ToolCallError("No material matching %r for nozzle %s. Use list_materials to see the options."
+                                    % (wanted, ext.variant.getName()))
+            if len(match) > 1:
+                names = ["%s (%s %s)" % (c[0], c[2].get("brand", ""), c[2].get("name", "")) for c in match[:10]]
+                raise ToolCallError("%r matches %d materials; use one of these ids: %s" % (
+                    wanted, len(match), ", ".join(names)))
+            base_file, node, meta = match[0]
+            position = str(index)
+
+            def private(mm):
+                mm._setMaterial(position, node)
+                mm._updateQualityWithMaterial()
+
+            self._apply_without_dialog(private, lambda mm: mm.setMaterial(position, node))
+            return {
+                "extruder": index,
+                "material": self._material_info(base_file, meta, ext.material.getMetaDataEntry("base_file")),
+                "quality": self._quality_summary(stack),
+            }
+        return self._main.run(run)
+
+    def _tool_set_nozzle(self, args):
+        wanted = str(args.get("nozzle", "")).strip()
+        if not wanted:
+            raise ToolCallError("nozzle must not be empty")
+
+        def run():
+            stack = self._global_stack()
+            index, ext = self._extruder(stack, args.get("extruder"))
+            machine_node = self._machine_node(stack)
+            if not machine_node.has_variants:
+                raise ToolCallError("This printer has no selectable nozzles in Cura.")
+            names = sorted(machine_node.variants)
+            match = [n for n in names if n.lower() == wanted.lower()] or \
+                [n for n in names if wanted.lower().replace("mm", "").strip() in n.lower()]
+            if len(match) != 1:
+                raise ToolCallError("%s nozzle %r. Available: %s" % (
+                    "Ambiguous" if match else "Unknown", wanted, ", ".join(names)))
+            variant_node = machine_node.variants[match[0]]
+            position = str(index)
+
+            def private(mm):
+                mm._setVariantNode(position, variant_node)
+                mm.updateMaterialWithVariant(position)
+                mm._updateQualityWithMaterial()
+
+            self._apply_without_dialog(private, lambda mm: mm.setVariant(position, variant_node))
+            return {
+                "extruder": index,
+                "nozzle": ext.variant.getName(),
+                "material": {"id": ext.material.getMetaDataEntry("base_file"), "name": ext.material.getName()},
+                "quality": self._quality_summary(stack),
+            }
+        return self._main.run(run)
+
+    # ================================================= per-object settings
+    @staticmethod
+    def _add_instance(stack, top, key, value, reset_state=False):
+        """Create a SettingInstance in a per-object container, like Cura's Per Model Settings panel."""
+        definition = stack.getSettingDefinition(key)
+        if definition is None:
+            raise ToolCallError("Cura has no definition for setting %s." % key)
+        instance = SettingInstance(definition, top)
+        instance.setProperty("value", value)
+        if reset_state:
+            instance.resetState()  # not shown as a user change
+        top.addInstance(instance)
+
+    def _object_stack(self, node):
+        stack = node.callDecoration("getStack")
+        if not stack:
+            node.addDecorator(SettingOverrideDecorator())
+            stack = node.callDecoration("getStack")
+        return stack, stack.getTop()
+
+    def _set_mesh_type(self, node, mesh_type):
+        """PerObjectSettingsTool.setMeshType for a given node."""
+        old = self._mesh_type(node)
+        if old == mesh_type:
+            return False
+        stack, top = self._object_stack(node)
+        for key in MESH_TYPE_KEYS:
+            if key != mesh_type:
+                if top.getInstance(key) is not None:
+                    top.removeInstance(key)
+            elif not (top.getInstance(key) is not None and top.getProperty(key, "value")):
+                self._add_instance(stack, top, key, True, reset_state=True)
+        for key, value in INFILL_MESH_DEFAULTS.items():
+            if mesh_type == "infill_mesh":
+                if top.getInstance(key) is None:
+                    self._add_instance(stack, top, key, value, reset_state=True)
+            elif old == "infill_mesh" and top.getInstance(key) is not None:
+                top.removeInstance(key)
+        return True
+
+    def _object_settings(self, node):
+        stack = self._global_stack()
+        info = {"id": node._mcp_id, "name": node.getName(), "mesh_type": self._mesh_type(node)}
+        position = node.callDecoration("getActiveExtruderPosition")
+        if position is not None:
+            try:
+                info["extruder"] = int(position)
+            except (TypeError, ValueError):
+                info["extruder"] = position
+        overrides = {}
+        for key, raw in sorted(self._object_overrides(node).items()):
+            definitions = stack.definition.findDefinitions(key=key)
+            entry = {"value": raw if not callable(raw) else str(raw)}
+            object_stack = node.callDecoration("getStack")
+            if object_stack is not None:
+                entry["effective"] = object_stack.getProperty(key, "value")
+            if definitions:
+                entry["label"] = definitions[0].label
+                if definitions[0].unit:
+                    entry["unit"] = definitions[0].unit
+            overrides[key] = entry
+        info["overrides"] = overrides
+        attached = [self._describe(child, brief=True) for child in self._attachments(node)]
+        if attached:
+            info["attachments"] = attached
+        return info
+
+    def _tool_get_object_settings(self, args):
+        obj_id = args.get("id")
+        return self._main.run(lambda: self._object_settings(self._find_node(obj_id, allow_attachments=True)))
+
+    def _tool_set_object_settings(self, args):
+        obj_id = args.get("id")
+        settings = args.get("settings") or {}
+        mesh_type = args.get("mesh_type")
+        extruder = args.get("extruder")
+        reset = args.get("reset")
+        if not isinstance(settings, dict):
+            raise ToolCallError("settings must be an object mapping setting keys to values")
+        if not (settings or mesh_type or extruder is not None or reset):
+            raise ToolCallError("Give settings, mesh_type, extruder or reset.")
+        if mesh_type is not None and mesh_type not in ["normal"] + MESH_TYPE_KEYS:
+            raise ToolCallError("mesh_type must be one of normal, %s" % ", ".join(MESH_TYPE_KEYS))
+        if reset is not None and reset != "all" and not (isinstance(reset, list) and all(isinstance(k, str) for k in reset)):
+            raise ToolCallError("reset must be a list of setting keys or \"all\"")
+
+        def run():
+            stack = self._global_stack()
+            node = self._find_node(obj_id, allow_attachments=True)
+            object_stack, top = self._object_stack(node)
+            warnings = []
+
+            # Validate everything before changing anything.
+            ext_index = None
+            if extruder is not None:
+                ext_index, _ext = self._extruder(stack, extruder)
+            planned = []
+            for key, raw in settings.items():
+                if key in MESH_TYPE_KEYS:
+                    raise ToolCallError("Use mesh_type=%r instead of setting %s directly." % (key, key))
+                definition = self._definition(stack, key)
+                if definition.type == "category":
+                    raise ToolCallError("%s is a category, not a setting" % key)
+                if stack.getProperty(key, "settable_per_mesh") is False:
+                    raise ToolCallError("%s can't be set per object in Cura; use set_settings to change it for the "
+                                        "whole print." % key)
+                value, value_warnings = self._convert_value(stack, object_stack, key, definition, raw)
+                warnings.extend(value_warnings)
+                planned.append((key, value))
+
+            if reset == "all":
+                for key in list(self._object_overrides(node)):
+                    top.removeInstance(key)
+            elif reset:
+                for key in reset:
+                    if top.getInstance(key) is not None and key not in MESH_TYPE_KEYS:
+                        top.removeInstance(key)
+            if mesh_type is not None:
+                self._set_mesh_type(node, mesh_type)
+            if ext_index is not None:
+                node.callDecoration("setActiveExtruder", stack.extruderList[ext_index].getId())
+
+            previous = [(key, top.getInstance(key) is not None, top.getProperty(key, "value")) for key, _v in planned]
+            for key, value in planned:
+                if top.getInstance(key) is None:
+                    self._add_instance(object_stack, top, key, value)
+                else:
+                    top.setProperty(key, "value", value)
+            errors = []
+            for key, _value in planned:
+                state = _state_name(object_stack.getProperty(key, "validationState"))
+                if state in ("MinimumError", "MaximumError", "Invalid", "Exception"):
+                    errors.append(self._validation_message(object_stack, key, state))
+                elif state in ("MinimumWarning", "MaximumWarning"):
+                    warnings.append(self._validation_message(object_stack, key, state))
+            if errors:
+                for key, had, old in reversed(previous):
+                    if had:
+                        top.setProperty(key, "value", old)
+                    else:
+                        top.removeInstance(key)
+                raise ToolCallError("The setting values were not changed. " + " ".join(errors))
+            for key, _value in planned:
+                if not object_stack.getProperty(key, "enabled"):
+                    warnings.append("%s is currently disabled for this object, so it has no effect." % key)
+
+            self._app().getController().getScene().sceneChanged.emit(node)
+            self._update_bounds()
+            result = self._object_settings(node)
+            if warnings:
+                result["warnings"] = warnings
+            return result
+        return self._main.run(run)
+
+    @staticmethod
+    def _box_mesh(width, height, depth):
+        """Box mesh centred on the origin with per-face normals (scene axes), like SupportEraser._createCube."""
+        x, y, z = width / 2.0, height / 2.0, depth / 2.0
+        verts = [
+            [-x, -y, z], [-x, y, z], [x, y, z], [x, -y, z],
+            [-x, y, -z], [-x, -y, -z], [x, -y, -z], [x, y, -z],
+            [x, -y, -z], [-x, -y, -z], [-x, -y, z], [x, -y, z],
+            [-x, y, -z], [x, y, -z], [x, y, z], [-x, y, z],
+            [-x, -y, z], [-x, -y, -z], [-x, y, -z], [-x, y, z],
+            [x, -y, -z], [x, -y, z], [x, y, z], [x, y, -z],
+        ]
+        indices = []
+        for i in range(0, 24, 4):
+            indices.append([i, i + 2, i + 1])
+            indices.append([i, i + 3, i + 2])
+        try:
+            import numpy
+            verts = numpy.asarray(verts, dtype=numpy.float32)
+            indices = numpy.asarray(indices, dtype=numpy.int32)
+        except ImportError:  # only in the offline tests; Cura always ships numpy
+            pass
+        mesh = MeshBuilder()
+        mesh.setVertices(verts)
+        mesh.setIndices(indices)
+        mesh.calculateNormals()
+        return mesh
+
+    def _tool_add_support_blocker(self, args):
+        obj_id = args.get("id")
+        size = args.get("size", 10)
+        if isinstance(size, dict):
+            dims = [size.get(axis, 10) for axis in ("x", "y", "z")]
+        else:
+            dims = [size] * 3
+        for value in dims:
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+                raise ToolCallError("size must be a positive number or {x, y, z} of positive numbers")
+        sx, sy, sz = (float(v) for v in dims)
+
+        def run():
+            app = self._app()
+            parent = self._find_node(obj_id)
+            bbox = parent.getBoundingBox()
+            if bbox is None:
+                raise ToolCallError("Object %s has no bounding box yet; try again." % obj_id)
+            cx = float(args["x"]) if args.get("x") is not None else bbox.center.x
+            cy = float(args["y"]) if args.get("y") is not None else -bbox.center.z
+            bottom = float(args["z"]) if args.get("z") is not None else 0.0
+
+            node = CuraSceneNode()
+            node.setName("Support blocker")
+            node.setSelectable(True)
+            node.setCalculateBoundingBox(True)
+            node.setMeshData(self._box_mesh(sx, sz, sy).build())  # scene: width=x, height=printer z, depth=printer y
+            node.calculateBoundingBoxMesh()
+            node.addDecorator(BuildPlateDecorator(app.getMultiBuildPlateModel().activeBuildPlate))
+            node.addDecorator(SliceableObjectDecorator())
+            stack, top = self._object_stack(node)
+            self._add_instance(stack, top, "anti_overhang_mesh", True, reset_state=True)
+
+            root = app.getController().getScene().getRoot()
+            operation = GroupedOperation()  # one Ctrl+Z removes it again
+            operation.addOperation(AddSceneNodeOperation(node, root))
+            operation.addOperation(SetParentOperation(node, parent))
+            operation.addOperation(TranslateOperation(node, Vector(cx, bottom + sz / 2.0, -cy), set_position=True))
+            operation.push()
+            app.getController().getScene().sceneChanged.emit(node)
+            self._top_level_nodes()  # assigns the blocker an id
+            result = {"object_id": obj_id, "blocker": self._describe(node, brief=True)}
+            overlaps = (cx + sx / 2 > bbox.left and cx - sx / 2 < bbox.right and
+                        -cy + sy / 2 > bbox.back and -cy - sy / 2 < bbox.front and
+                        bottom < bbox.top and bottom + sz > bbox.bottom)
+            if not overlaps:
+                result["warning"] = ("The blocker doesn't overlap object %s, so it won't block any of its support."
+                                     % obj_id)
+            return result
+        return self._main.run(run)
+
+    # ==================================================== printer devices
+    # Everything goes through Cura's output devices, so the printer plugin (e.g. OctoPrint Connection)
+    # handles connections and authentication. Credentials such as the OctoPrint API key are never read.
+
+    def _printer_devices(self):
+        manager = self._app().getOutputDeviceManager()
+        return [d for d in manager.getOutputDevices() if isinstance(d, PrinterOutputDevice)]
+
+    @staticmethod
+    def _is_octoprint(device):
+        return "octoprint" in type(device).__name__.lower()
+
+    @staticmethod
+    def _connection_state(device):
+        state = getattr(device, "connectionState", None)
+        try:
+            return ConnectionState(int(state)).name.lower()
+        except (TypeError, ValueError):
+            return str(state)
+
+    @staticmethod
+    def _describe_printer_model(printer):
+        info = {"name": printer.name, "state": printer.state or "unknown"}
+        info["bed_c"] = {"actual": _r(printer.bedTemperature, 1), "target": _r(printer.targetBedTemperature, 1)}
+        info["hotends_c"] = [{"extruder": index, "actual": _r(ext.hotendTemperature, 1),
+                              "target": _r(ext.targetHotendTemperature, 1)}
+                             for index, ext in enumerate(printer.extruders)]
+        job = printer.activePrintJob
+        if job is not None:
+            elapsed, total = int(job.timeElapsed), int(job.timeTotal)
+            info["job"] = {
+                "name": job.name,
+                "state": job.state,
+                "progress_pct": _r(job.progress * 100, 1),
+                "elapsed": _format_duration(elapsed),
+                "remaining": _format_duration(max(total - elapsed, 0)),
+                "elapsed_s": elapsed,
+                "total_s": total,
+            }
+        return info
+
+    def _describe_device(self, device):
+        info = {
+            "id": device.getId(),
+            "name": device.getName(),
+            "type": "octoprint" if self._is_octoprint(device) else type(device).__name__,
+            "connection": self._connection_state(device),
+        }
+        text = getattr(device, "connectionText", None)
+        if text:
+            info["connection_text"] = text
+        address = getattr(device, "address", None)
+        if address:
+            info["address"] = address
+        if self._is_octoprint(device):
+            octo = {}
+            for key, attr in (("version", "octoPrintVersion"), ("printer_profile", "printerName")):
+                value = getattr(device, attr, None)
+                if value:
+                    octo[key] = value
+            options = getattr(device, "_upload_options", None)
+            if options is not None and hasattr(options, "autoPrint"):
+                octo["starts_print_after_upload"] = bool(options.autoPrint)
+            confirm = getattr(device, "confirmUploadOptions", None)
+            if confirm is not None:
+                octo["asks_for_upload_options"] = bool(confirm)
+            info["octoprint"] = octo
+        info["printers"] = [self._describe_printer_model(p) for p in (device.printers or [])]
+        return info
+
+    def _tool_get_printer_status(self, args):
+        def run():
+            devices = [self._describe_device(d) for d in self._printer_devices()]
+            result = {"devices": devices}
+            if not devices:
+                result["note"] = ("Cura has no printer connection for the active printer. For OctoPrint, install the "
+                                  "'OctoPrint Connection' plugin from the Marketplace and link the printer under "
+                                  "Preferences > Printers > Connect OctoPrint.")
+            return result
+        return self._main.run(run)
+
+    def _tool_send_to_printer(self, args):
+        if args.get("confirm") is not True:
+            raise ToolCallError("send_to_printer starts a real print. Ask the user to confirm, then call it again "
+                                "with confirm=true.")
+        wanted = args.get("device")
+        timeout = float(args.get("timeout_s", 120))
+
+        def start():
+            if self._backend_state() != int(BackendState.Done):
+                raise ToolCallError("No completed slice (slice state: %s). Call slice first."
+                                    % STATE_NAMES.get(self._backend_state()))
+            devices = self._printer_devices()
+            if wanted:
+                matches = [d for d in devices if d.getId() == wanted]
+                if not matches:
+                    raise ToolCallError("No printer device %r. Available: %s" % (
+                        wanted, ", ".join(d.getId() for d in devices) or "none"))
+                device = matches[0]
+            else:
+                octo = [d for d in devices if self._is_octoprint(d)]
+                if len(octo) == 1 or len(devices) == 1:
+                    device = (octo or devices)[0]
+                elif not devices:
+                    raise ToolCallError("Cura has no printer connection for the active printer (see "
+                                        "get_printer_status).")
+                else:
+                    raise ToolCallError("Several printer devices; pass device: %s" % ", ".join(
+                        d.getId() for d in devices))
+            if int(getattr(device, "connectionState", -1)) not in (int(ConnectionState.Connected),
+                                                                   int(ConnectionState.Busy)):
+                raise ToolCallError("%s is not connected (%s)." % (
+                    device.getName(), getattr(device, "connectionText", "") or self._connection_state(device)))
+            if device.activePrinter is None:
+                raise ToolCallError("%s has no printer attached." % device.getName())
+
+            app = self._app()
+            stack = self._global_stack()
+            job_name = app.getPrintInformation().jobName
+            old_error = getattr(device, "_error_message", None)
+            root = app.getController().getScene().getRoot()
+            try:
+                # Same call as Cura's print button (OutputDeviceManagerProxy._writeToDevice).
+                device.requestWrite([root], job_name, None, app.getMeshFileHandler(), filter_by_machine=True,
+                                    preferred_mimetypes=stack.getMetaDataEntry("preferred_output_file_formats"))
+            except OutputDeviceError.UserCanceledError:
+                raise ToolCallError("The print was cancelled in Cura.")
+            except OutputDeviceError.DeviceBusyError:
+                raise ToolCallError("%s is busy." % device.getName())
+            except OutputDeviceError.WriteRequestFailedError as exc:
+                raise ToolCallError("%s refused the job: %s" % (device.getName(), exc))
+            options = getattr(device, "_upload_options", None)
+            auto_print = getattr(options, "autoPrint", None)
+            asks = bool(getattr(device, "confirmUploadOptions", False))
+            return device.getId(), job_name, old_error, auto_print, asks, self._is_octoprint(device)
+
+        device_id, job_name, old_error, auto_print, asks, octoprint = self._main.run(start)
+        result = {"device": device_id, "job_name": job_name}
+        if auto_print is not None:
+            result["starts_print_after_upload"] = bool(auto_print)
+
+        def device_now():
+            for device in self._printer_devices():
+                if device.getId() == device_id:
+                    return device
+            return None
+
+        if octoprint and asks:
+            result["status"] = "waiting_for_confirmation"
+            result["note"] = ("Cura is showing the OctoPrint upload options dialog. The job is sent once the user "
+                              "confirms it in Cura.")
+            return result
+
+        if octoprint:
+            # Follow the plugin's own state: it shows a progress message while uploading and clears it when
+            # OctoPrint has stored the file; problems arrive as a new error message.
+            def poll():
+                device = device_now()
+                if device is None:
+                    return "gone", None
+                error = getattr(device, "_error_message", None)
+                if error is not None and error is not old_error:
+                    try:
+                        return "error", error.getText()
+                    except Exception:
+                        return "error", "OctoPrint reported an error (see the Cura window)."
+                if getattr(device, "_waiting_for_printer", False):
+                    return "waiting_for_printer", None
+                if getattr(device, "_waiting_for_analysis", False):
+                    return "waiting_for_analysis", None
+                return ("uploading" if getattr(device, "_progress_message", None) is not None else "idle"), None
+
+            deadline = time.monotonic() + timeout
+            seen_upload = False
+            status = "requested"
+            while time.monotonic() < deadline:
+                state, detail = self._main.run(poll)
+                if state == "error":
+                    raise ToolCallError("OctoPrint: %s%s" % (
+                        detail, " Cura offers to queue the job instead; see the Cura window."
+                        if "busy" in (detail or "").lower() or "offline" in (detail or "").lower() else ""))
+                if state in ("waiting_for_printer", "waiting_for_analysis", "gone"):
+                    status = state
+                    break
+                if state == "uploading":
+                    seen_upload = True
+                elif seen_upload:
+                    time.sleep(0.5)  # an error message follows the progress message immediately if any
+                    state, detail = self._main.run(poll)
+                    if state == "error":
+                        raise ToolCallError("OctoPrint: %s" % detail)
+                    status = "print_started" if auto_print else "uploaded"
+                    break
+                time.sleep(0.5)
+            else:
+                status = "uploading" if seen_upload else "requested"
+            result["status"] = status
+            notes = {
+                "uploading": "The upload is still running; check get_printer_status shortly.",
+                "requested": "Cura accepted the job but the upload hasn't started yet; check the Cura window.",
+                "waiting_for_printer": "OctoPrint is connecting to (or powering on) the printer; the job starts "
+                                       "when it's ready. Cura shows a message with Queue/Cancel options.",
+                "waiting_for_analysis": "OctoPrint is analysing the file before printing.",
+                "gone": "The printer device disappeared from Cura during the upload.",
+                "uploaded": "The file is on OctoPrint but not printing (the plugin is set to upload only).",
+            }
+            if status in notes:
+                result["note"] = notes[status]
+        else:
+            result["status"] = "sent"
+            result["note"] = "Cura handed the job to the device; use get_printer_status to follow it."
+
+        time.sleep(0.5)
+        device = self._main.run(device_now)
+        if device is not None:
+            result["printer"] = self._main.run(lambda: self._describe_device(device))
+        return result
+
+    # ============================================================ preview
+    def _set_camera(self, camera):
+        if not camera:
+            return
+        if camera not in CAMERA_PRESETS:
+            raise ToolCallError("camera must be one of %s" % ", ".join(CAMERA_PRESETS))
+        coordinate, angle = CAMERA_PRESETS[camera]
+        self._app().getController().setCameraRotation(coordinate, angle)
+
+    def _tool_preview_layers(self, args):
+        layer = args.get("layer")
+        camera = args.get("camera")
+        size = max(64, min(2048, int(args.get("size", 1024))))
+        stay = bool(args.get("stay_in_preview", False))
+        timeout = float(args.get("timeout_s", 60))
+        if camera is not None and camera not in CAMERA_PRESETS:
+            raise ToolCallError("camera must be one of %s" % ", ".join(CAMERA_PRESETS))
+
+        def start():
+            if self._backend_state() != int(BackendState.Done):
+                raise ToolCallError("No completed slice (slice state: %s). Call slice first."
+                                    % STATE_NAMES.get(self._backend_state()))
+            if self._app().getMainWindow() is None:
+                raise ToolCallError("The Cura window is not available yet.")
+            controller = self._app().getController()
+            stage = controller.getActiveStage()
+            previous = stage.getPluginId() if stage is not None else None
+            controller.setActiveStage("PreviewStage")
+            self._set_camera(camera)
+            return previous
+
+        def poll():
+            view = self._app().getController().getActiveView()
+            if view is None or view.getPluginId() != "SimulationView":
+                return None
+            busy = getattr(self._app().getBackend(), "_process_layers_job", None) is not None
+            max_layers = view.getMaxLayers()
+            return None if busy or max_layers <= 0 else max_layers
+
+        def restore(previous):
+            if not stay and previous and previous != "PreviewStage":
+                self._app().getController().setActiveStage(previous)
+
+        previous = self._main.run(start)
+        deadline = time.monotonic() + timeout
+        max_layers = None
+        while time.monotonic() < deadline:
+            max_layers = self._main.run(poll)
+            if max_layers:
+                break
+            time.sleep(0.25)
+        if not max_layers:
+            self._main.run(lambda: restore(previous))
+            raise ToolCallError("Cura did not finish preparing the layer view within %.0f s." % timeout)
+
+        count = max_layers + 1
+        shown = count if layer is None else max(1, min(int(layer), count))
+
+        def show():
+            view = self._app().getController().getActiveView()
+            view.setLayer(shown - 1)
+            if hasattr(view, "setMinimumLayer"):
+                view.setMinimumLayer(0)
+
+        self._main.run(show)
+        time.sleep(0.6)  # let SimulationView rebuild the visible layers and Qt render a frame
+
+        def capture():
+            view = self._app().getController().getActiveView()
+            height = None
+            if hasattr(view, "getCurrentLayerHeight"):
+                try:
+                    height = float(view.getCurrentLayerHeight()) or None
+                except Exception:
+                    height = None
+            image = self._grab_window(self._app().getMainWindow())
+            if image is None or image.isNull():
+                restore(previous)
+                raise ToolCallError("Could not capture the Cura window (is it minimised?).")
+            if image.width() > size:
+                image = image.scaledToWidth(size, Qt.TransformationMode.SmoothTransformation)
+            blank = self._is_blank(image)
+            data = self._png(image)
+            restore(previous)
+            return data, image.width(), image.height(), height, blank
+
+        data, width, height_px, layer_z, blank = self._main.run(capture, timeout=60)
+        summary = {"layer": shown, "layer_count": count, "width": width, "height": height_px,
+                   "view": "preview" if stay else "returned to %s" % (previous or "previous view")}
+        if layer_z:
+            summary["layer_z_mm"] = _r(layer_z, 3)
+        if blank:
+            summary["note"] = "The capture came out blank; Cura may be minimised or hidden behind another window."
+        return _Raw({
+            "content": [
+                {"type": "image", "data": base64.b64encode(data).decode("ascii"), "mimeType": "image/png"},
+                {"type": "text", "text": json.dumps(summary)},
+            ],
+            "isError": False,
+        })
 
     # =============================================================== slicing
     def _estimate(self):
@@ -1302,6 +2164,15 @@ class CuraTools:
 
     # ============================================================== snapshot
     @staticmethod
+    def _png(image):
+        buffer = QBuffer()
+        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+        image.save(buffer, "PNG")
+        data = bytes(buffer.data())
+        buffer.close()
+        return data
+
+    @staticmethod
     def _is_blank(image):
         """True if a 7x7 grid of sample pixels all have the same colour."""
         try:
@@ -1337,10 +2208,19 @@ class CuraTools:
         if mode not in ("model", "window"):
             raise ToolCallError("mode must be \"model\" or \"window\"")
         size = max(64, min(2048, size))
+        camera = args.get("camera")
+        if camera is not None and camera not in CAMERA_PRESETS:
+            raise ToolCallError("camera must be one of %s" % ", ".join(CAMERA_PRESETS))
+        if camera:
+            self._main.run(lambda: self._set_camera(camera))
+            time.sleep(0.4)  # let Qt render a frame from the new camera before capturing
 
         def run():
             app = self._app()
             notes = []
+            if camera and mode == "model":
+                notes.append("The model snapshot uses its own isometric camera; Cura's view was still moved to %s."
+                             % camera)
             image = None
             used = mode
             if mode == "model":
@@ -1371,11 +2251,7 @@ class CuraTools:
                     notes.append("The window capture came out blank; Cura may be minimised or hidden.")
                 if image.width() > size:
                     image = image.scaledToWidth(size, Qt.TransformationMode.SmoothTransformation)
-            buffer = QBuffer()
-            buffer.open(QIODevice.OpenModeFlag.WriteOnly)
-            image.save(buffer, "PNG")
-            data = bytes(buffer.data())
-            buffer.close()
+            data = self._png(image)
             return data, image.width(), image.height(), used, notes
 
         data, width, height, used, notes = self._main.run(run, timeout=60)

@@ -91,22 +91,48 @@ loaded." The Node alternative is `npx mcp-remote http://127.0.0.1:7789/mcp`.
 | `list_quality_profiles` | Quality profiles with layer heights, available intents, custom profiles |
 | `list_printers` | Configured printers |
 | `get_print_estimate` | Print time (total and per feature) and material length/weight/cost |
-| `get_snapshot` | PNG of the models (isometric) or of the whole Cura window |
+| `get_snapshot` | PNG of the models (isometric) or of the whole Cura window, optionally from a camera preset |
+| `list_materials` | Materials for an extruder's nozzle and filament diameter, plus the available nozzles |
+| `get_object_settings` | One object's mesh type, extruder, per-object overrides and attached support blockers |
+| `preview_layers` | Opens Cura's Preview at a given layer and camera preset and returns a PNG, layer count and layer height |
+| `get_printer_status` | Connected printers (e.g. OctoPrint): connection, temperatures, current job and progress |
 | `load_model` | Load an STL/3MF/OBJ/... by absolute path and wait for it |
-| `clear_build_plate`, `delete_object` | Remove objects |
-| `move_object`, `rotate_object`, `scale_object` | Transform an object (undoable in Cura with Ctrl+Z) |
+| `clear_build_plate`, `delete_object` | Remove objects (or a support blocker) |
+| `move_object`, `rotate_object`, `scale_object` | Transform an object; each call is a single Ctrl+Z in Cura |
 | `arrange_all` | Cura's auto-arrange |
-| `set_settings`, `reset_settings` | Change or revert settings, validated against type, options and limits |
+| `set_settings`, `reset_settings` | Change or revert settings, checked by type, options and Cura's own validator |
 | `set_quality_profile` | Switch quality type and intent, or a custom profile, without Cura's keep/discard dialog |
+| `set_material`, `set_nozzle` | Change an extruder's material or nozzle, without the keep/discard dialog |
+| `set_object_settings` | Per-object overrides, mesh type (infill/cutting/support mesh, blocker) and extruder |
+| `add_support_blocker` | Attach a box where Cura generates no support |
+| `undo`, `redo` | Cura's undo stack for build-plate changes |
 | `set_active_printer` | Switch printers |
 | `slice` | Slice and wait; returns the estimate or the reason slicing failed |
 | `export_gcode` | Write the G-code (post-processing scripts applied) to a file or folder |
+| `send_to_printer` | **Starts a real print** on a connected printer, like Cura's "Print with OctoPrint" button |
 
 **Coordinates** are printer millimetres relative to the centre of the build plate: x right, y toward
 the back, z up. An object's position is its bounding-box centre in x/y and its bottom in z.
 
 A typical session: *"Load C:\\models\\bracket.stl, rotate it 90° around x, use 0.2 mm layers with 15 %
 infill and a brim, slice it and tell me the print time, then export the G-code to my Desktop."*
+
+## Printing through OctoPrint
+
+If the [OctoPrint Connection](https://marketplace.ultimaker.com/app/cura/plugins/fieldOfView/OctoPrintPlugin)
+plugin is installed and the printer is linked to OctoPrint (Preferences → Printers → Connect OctoPrint),
+`get_printer_status` reports OctoPrint's connection, temperatures and job progress, and `send_to_printer`
+sends the sliced job. Other printer connections Cura supports (USB, UltiMaker network printers) appear
+the same way.
+
+- Everything goes through Cura's output devices, so the OctoPrint plugin handles the connection and the
+  API key. The MCP server never reads or returns credentials.
+- `send_to_printer` starts a physical print. It refuses to run unless called with `confirm: true`, and its
+  description tells AI clients to ask you first. Whether the job starts printing or is only uploaded
+  follows the plugin's "start print job after uploading" option. If the plugin is set to show its upload
+  options dialog, the job waits for you to confirm it in Cura.
+- If OctoPrint is busy or the printer is offline, the tool reports the plugin's error; Cura's own message
+  offers to queue the job instead.
 
 ## Configuration
 

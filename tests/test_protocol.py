@@ -288,7 +288,10 @@ class ToolDefsTests(unittest.TestCase):
         expected = {"get_status", "list_objects", "get_settings", "search_settings", "list_quality_profiles",
                     "list_printers", "get_print_estimate", "get_snapshot", "load_model", "clear_build_plate",
                     "delete_object", "move_object", "rotate_object", "scale_object", "arrange_all", "set_settings",
-                    "reset_settings", "set_quality_profile", "set_active_printer", "slice", "export_gcode"}
+                    "reset_settings", "set_quality_profile", "set_active_printer", "slice", "export_gcode",
+                    "list_materials", "set_material", "set_nozzle", "get_object_settings", "set_object_settings",
+                    "add_support_blocker", "preview_layers", "undo", "redo",
+                    "get_printer_status", "send_to_printer"}
         self.assertEqual(set(names), expected)
         for tool in tool_defs.TOOLS:
             self.assertEqual(tool["inputSchema"]["type"], "object")

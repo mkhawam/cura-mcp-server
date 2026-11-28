@@ -185,6 +185,11 @@ class ToolTests(ServerTestCase):
         self.assertEqual(status["printer"]["build_volume_mm"], {"x": 220.0, "y": 220.0, "z": 250.0})
         self.assertEqual(status["extruders"][0]["material"], "Generic PLA")
         self.assertEqual(status["quality"]["quality_type"], "normal")
+        self.assertEqual(status["quality"]["layer_height"], 0.2)
+        self.assertEqual(status["quality"]["profile_layer_height"], 0.2)
+        self.ok("set_settings", settings={"layer_height": 0.15})
+        quality = self.ok("get_status")["quality"]
+        self.assertEqual((quality["layer_height"], quality["profile_layer_height"]), (0.15, 0.2))
         self.assertEqual(status["object_count"], 0)
         self.assertEqual(status["slice_state"], "not_started")
         self.assertEqual(status["server_url"], self.url)
@@ -424,6 +429,232 @@ class ToolTests(ServerTestCase):
         copy.translate(fake_cura.Vector(0, 10, 0))
         ids = [o["id"] for o in self.ok("list_objects")["objects"]]
         self.assertEqual(ids, [1, 2])
+
+
+class FeatureTests(ServerTestCase):
+    """Materials/nozzles, per-object settings, support blockers, undo/redo and layer preview."""
+
+    def load(self, name="cube.stl"):
+        return self.ok("load_model", path=self.model_file(name))["objects"]
+
+    def test_list_materials(self):
+        listing = self.ok("list_materials")
+        self.assertEqual(listing["nozzle"], "0.4mm Nozzle")
+        self.assertEqual(listing["available_nozzles"], ["0.4mm Nozzle", "0.6mm Nozzle"])
+        ids = [m["id"] for m in listing["materials"]]
+        self.assertEqual(ids[0], "generic_pla")  # active material first
+        self.assertTrue(listing["materials"][0]["active"])
+        self.assertNotIn("generic_pla_285", ids)  # 2.85 mm filament doesn't fit a 1.75 mm extruder
+        self.assertEqual([m["id"] for m in self.ok("list_materials", query="petg")["materials"]], ["generic_petg"])
+        self.assertEqual([m["id"] for m in self.ok("list_materials", brand="custom")["materials"]], ["inland_pla"])
+        self.assertEqual(len(self.ok("list_materials", type="PLA")["materials"]), 2)
+        self.assertIn("does not exist", self.err("list_materials", extruder=4))
+
+    def test_set_material(self):
+        result = self.ok("set_material", material="Generic PETG")
+        self.assertEqual(result["material"]["id"], "generic_petg")
+        self.assertEqual(self.env.app.machine_manager.material_calls, [("0", "generic_petg")])
+        self.assertEqual(self.ok("get_status")["extruders"][0]["material"], "Generic PETG")
+        self.assertEqual(self.ok("set_material", material="inland_pla")["material"]["name"], "Inland 3d PLA")
+        self.assertIn("matches 2 materials", self.err("set_material", material="pla"))
+        self.assertIn("No material matching", self.err("set_material", material="generic_pla_285"))
+
+    def test_set_nozzle(self):
+        self.ok("set_material", material="inland_pla")
+        result = self.ok("set_nozzle", nozzle="0.6")
+        self.assertEqual(result["nozzle"], "0.6mm Nozzle")
+        # Inland PLA has no 0.6 mm profile, so Cura falls back to another material.
+        self.assertEqual(result["material"]["id"], "generic_pla")
+        self.assertIn("Unknown nozzle", self.err("set_nozzle", nozzle="1.2mm"))
+
+    def test_object_settings(self):
+        self.load()
+        info = self.ok("set_object_settings", id=1, settings={"infill_sparse_density": 50, "wall_line_count": 4})
+        self.assertEqual(info["mesh_type"], "normal")
+        self.assertEqual(info["overrides"]["infill_sparse_density"]["value"], 50.0)
+        self.assertEqual(info["overrides"]["wall_line_count"]["effective"], 4)
+        listed = self.ok("list_objects")["objects"][0]
+        self.assertEqual(listed["per_object_settings"], ["infill_sparse_density", "wall_line_count"])
+        self.assertIn("can't be set per object", self.err("set_object_settings", id=1,
+                                                         settings={"layer_height": 0.1}))
+        warned = self.ok("set_object_settings", id=1, settings={"infill_sparse_density": 150})
+        self.assertIn("recommended maximum of 100", warned["warnings"][0])
+        text = self.err("set_object_settings", id=1, settings={"wall_line_count": 6, "magic_spiralize": True})
+        self.assertIn("not changed", text)
+        self.assertEqual(self.ok("get_object_settings", id=1)["overrides"]["wall_line_count"]["value"], 4)
+        self.assertNotIn("magic_spiralize", self.ok("get_object_settings", id=1)["overrides"])
+        self.assertIn("mesh_type", self.err("set_object_settings", id=1, settings={"support_mesh": True}))
+
+        info = self.ok("set_object_settings", id=1, mesh_type="infill_mesh")
+        self.assertEqual(info["mesh_type"], "infill_mesh")
+        self.assertIn("wall_thickness", info["overrides"])  # Cura's infill-mesh defaults
+        self.assertEqual(self.ok("list_objects")["objects"][0]["mesh_type"], "infill_mesh")
+        info = self.ok("set_object_settings", id=1, mesh_type="normal")
+        self.assertEqual(info["mesh_type"], "normal")
+        self.assertNotIn("wall_thickness", info["overrides"])
+
+        info = self.ok("set_object_settings", id=1, reset=["wall_line_count"])
+        self.assertEqual(list(info["overrides"]), ["infill_sparse_density"])
+        self.assertEqual(self.ok("set_object_settings", id=1, reset="all")["overrides"], {})
+        self.assertEqual(self.ok("set_object_settings", id=1, extruder=0)["extruder"], 0)
+        self.assertIn("does not exist", self.err("set_object_settings", id=1, extruder=3))
+        self.assertIn("Give settings", self.err("set_object_settings", id=1))
+
+    def test_support_blocker(self):
+        self.load()  # 20 x 30 x 10 mm, centred on the plate
+        result = self.ok("add_support_blocker", id=1, x=5, y=5, size=4)
+        blocker = result["blocker"]
+        self.assertEqual(blocker["id"], 2)
+        self.assertEqual(blocker["mesh_type"], "anti_overhang_mesh")
+        self.assertEqual(blocker["position"], {"x": 5.0, "y": 5.0, "z": 0.0})
+        self.assertEqual(blocker["size"], {"x": 4.0, "y": 4.0, "z": 4.0})
+        self.assertNotIn("warning", result)
+        objects = self.ok("list_objects")["objects"]
+        self.assertEqual([o["id"] for o in objects], [1])  # the blocker is an attachment, not an object
+        self.assertEqual([a["id"] for a in objects[0]["attachments"]], [2])
+        moved = self.ok("move_object", id=1, x=10, relative=True)["object"]
+        self.assertEqual(moved["attachments"][0]["position"]["x"], 15.0)  # moves with its object
+        self.assertIn("attached to object 1", self.err("rotate_object", id=2, z=90))
+        box = self.ok("add_support_blocker", id=1, size={"x": 2, "y": 3, "z": 8})["blocker"]
+        self.assertEqual(box["size"], {"x": 2.0, "y": 3.0, "z": 8.0})
+        far = self.ok("add_support_blocker", id=1, x=100, y=100)
+        self.assertIn("doesn't overlap", far["warning"])
+        self.assertEqual(self.ok("delete_object", id=2)["deleted"]["name"], "Support blocker")
+        self.assertEqual(len(self.ok("list_objects")["objects"][0]["attachments"]), 2)
+
+    def test_undo_redo(self):
+        self.load()
+        self.ok("move_object", id=1, x=30)
+        objects = self.ok("undo")["objects"]
+        self.assertEqual(objects[0]["position"]["x"], 0.0)
+        self.assertEqual(self.ok("redo")["objects"][0]["position"]["x"], 30.0)
+        self.ok("rotate_object", id=1, z=90)
+        self.assertEqual(self.ok("list_objects")["objects"][0]["size"]["x"], 30.0)
+        undone = self.ok("undo")  # rotate + re-centre is one undo step
+        self.assertEqual(undone["undone"], 1)
+        self.assertEqual(undone["objects"][0]["size"], {"x": 20.0, "y": 30.0, "z": 10.0})
+        self.assertEqual(undone["objects"][0]["position"]["x"], 30.0)
+        self.ok("scale_object", id=1, factor=2)
+        self.assertEqual(self.ok("undo")["objects"][0]["size"], {"x": 20.0, "y": 30.0, "z": 10.0})
+        self.ok("add_support_blocker", id=1)
+        self.assertNotIn("attachments", self.ok("undo")["objects"][0])
+        result = self.ok("undo", steps=10)
+        self.assertIn("Nothing more to undo", result["note"])
+        self.assertEqual(result["objects"][0]["position"]["x"], 0.0)
+
+    def test_preview_layers(self):
+        self.assertIn("Call slice first", self.err("preview_layers"))
+        self.load()
+        self.ok("slice")
+        controller = self.env.app.controller
+        result, text = self.call("preview_layers", layer=10, camera="top", size=800)
+        self.assertFalse(result["isError"], text)
+        self.assertEqual(result["content"][0]["type"], "image")
+        summary = json.loads(text)
+        self.assertEqual((summary["layer"], summary["layer_count"]), (10, 50))
+        self.assertEqual(summary["layer_z_mm"], 2.0)
+        self.assertEqual(summary["width"], 800)
+        self.assertEqual(controller.simulation.layer, 9)  # SimulationView is 0-based
+        self.assertEqual(controller.camera_calls, [("y", 90)])
+        self.assertEqual(controller.stage_history, ["PreviewStage", "PrepareStage"])  # back where it was
+        summary = json.loads(self.call("preview_layers")[1])
+        self.assertEqual(summary["layer"], 50)  # default: the top layer
+        self.assertEqual(json.loads(self.call("preview_layers", layer=999)[1])["layer"], 50)
+        summary = json.loads(self.call("preview_layers", layer=1, stay_in_preview=True)[1])
+        self.assertEqual(controller.stage.getPluginId(), "PreviewStage")
+        self.assertEqual(summary["view"], "preview")
+
+    def test_snapshot_camera(self):
+        self.load()
+        result, text = self.call("get_snapshot", mode="window", camera="left")
+        self.assertFalse(result["isError"], text)
+        self.assertEqual(self.env.app.controller.camera_calls, [("x", 90)])
+        self.assertIn("camera must be one of", self.err("get_snapshot", camera="sideways"))
+
+
+class PrinterTests(ServerTestCase):
+    """get_printer_status / send_to_printer against a fake OctoPrint Connection device."""
+
+    def octoprint(self):
+        return next(d for d in self.env.app.output_devices.devices if d.getId() == "octoprint_ender")
+
+    def sliced(self):
+        self.ok("load_model", path=self.model_file())
+        self.ok("slice")
+
+    def test_status(self):
+        result, text = self.call("get_printer_status")
+        self.assertFalse(result["isError"], text)
+        self.assertNotIn("SECRET-API-KEY", text)
+        devices = json.loads(text)["devices"]
+        self.assertEqual([d["id"] for d in devices], ["octoprint_ender"])  # the local-file device is skipped
+        device = devices[0]
+        self.assertEqual((device["type"], device["connection"]), ("octoprint", "connected"))
+        self.assertEqual(device["octoprint"], {"version": "1.10.2", "printer_profile": "Ender-3 S1",
+                                               "starts_print_after_upload": True,
+                                               "asks_for_upload_options": False})
+        printer = device["printers"][0]
+        self.assertEqual(printer["state"], "idle")
+        self.assertEqual(printer["bed_c"], {"actual": 23.0, "target": 0.0})
+        self.assertEqual(printer["hotends_c"], [{"extruder": 0, "actual": 24.5, "target": 0.0}])
+        self.assertNotIn("job", printer)
+
+    def test_no_devices(self):
+        self.env.app.output_devices.devices = []
+        result = self.ok("get_printer_status")
+        self.assertEqual(result["devices"], [])
+        self.assertIn("OctoPrint Connection", result["note"])
+        self.sliced()
+        self.assertIn("no printer connection", self.err("send_to_printer", confirm=True))
+
+    def test_send_requires_confirm_and_slice(self):
+        self.assertIn("confirm=true", self.err("send_to_printer", confirm=False))
+        self.assertIn("Call slice first", self.err("send_to_printer", confirm=True))
+        self.assertEqual(self.octoprint().requests, [])
+
+    def test_send_starts_print(self):
+        self.sliced()
+        result, text = self.call("send_to_printer", confirm=True)
+        self.assertFalse(result["isError"], text)
+        self.assertNotIn("SECRET-API-KEY", text)
+        sent = json.loads(text)
+        self.assertEqual(sent["status"], "print_started")
+        self.assertEqual(sent["job_name"], "CFFF_cube")
+        request = self.octoprint().requests[0]
+        self.assertEqual(request["file_name"], "CFFF_cube")
+        self.assertTrue(request["kwargs"]["filter_by_machine"])
+        self.assertIs(request["nodes"][0], self.env.app.scene.getRoot())
+        job = sent["printer"]["printers"][0]["job"]
+        self.assertEqual((job["name"], job["state"], job["progress_pct"]), ("CFFF_cube", "printing", 25.0))
+        self.assertEqual(job["remaining"], "30m 0s")
+
+    def test_send_upload_only(self):
+        self.sliced()
+        self.octoprint()._upload_options.autoPrint = False
+        sent = self.ok("send_to_printer", confirm=True)
+        self.assertEqual(sent["status"], "uploaded")
+        self.assertIn("not printing", sent["note"])
+
+    def test_send_when_busy(self):
+        self.sliced()
+        self.octoprint().printers[0].state = "printing"
+        text = self.err("send_to_printer", confirm=True)
+        self.assertIn("OctoPrint is busy", text)
+        self.assertIn("queue", text)
+
+    def test_send_waits_for_upload_dialog(self):
+        self.sliced()
+        self.octoprint().confirmUploadOptions = True
+        sent = self.ok("send_to_printer", confirm=True)
+        self.assertEqual(sent["status"], "waiting_for_confirmation")
+        self.assertIn("upload options dialog", sent["note"])
+
+    def test_send_not_connected_or_unknown_device(self):
+        self.sliced()
+        self.assertIn("No printer device", self.err("send_to_printer", confirm=True, device="nope"))
+        self.octoprint().connectionState = fake_cura.ConnectionState.Closed
+        self.assertIn("not connected", self.err("send_to_printer", confirm=True))
+        self.assertEqual(self.octoprint().requests, [])
 
 
 class BridgeTests(ServerTestCase):
