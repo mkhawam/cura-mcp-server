@@ -14,20 +14,38 @@ G-code and take a snapshot of the build plate.
 
 ## Install
 
-Requires Cura 5.x (plugin SDK 8). Tested against Cura 5.14.
+Requires Cura 5.x (plugin SDK 8). Tested against Cura 5.14 on Windows.
 
-1. Start the Cura version you want once, so `%APPDATA%\cura\<version>` exists.
-2. From this folder:
+Start the Cura version you want once first, so its settings folder exists. Then install from this
+folder and restart Cura. **Extensions → MCP Server → Show connection info** confirms the server is
+running; search the log for `MCP` if it isn't.
 
-   ```powershell
-   .\install.ps1                      # newest Cura config folder
-   .\install.ps1 -CuraVersion 5.14    # or a specific one
-   ```
+**Windows** (plugin goes to `%APPDATA%\cura\<version>\plugins`, log at `%APPDATA%\cura\<version>\cura.log`):
 
-3. Restart Cura. **Extensions → MCP Server → Show connection info** confirms the server is running.
-   The log is `%APPDATA%\cura\<version>\cura.log` (search for `MCP`).
+```powershell
+.\install.ps1                      # newest Cura version found
+.\install.ps1 -CuraVersion 5.14    # or a specific one
+.\install.ps1 -CuraVersion 5.14 -Uninstall
+```
 
-To remove it: `.\install.ps1 -CuraVersion 5.14 -Uninstall`.
+**Linux and macOS**:
+
+```bash
+./install.sh                       # newest Cura version found
+./install.sh --version 5.14        # or a specific one
+./install.sh --flatpak             # only the Flatpak install
+./install.sh --version 5.14 --uninstall
+```
+
+| Install | Plugin folder (log is `cura.log` in the `<version>` folder) |
+| --- | --- |
+| Linux AppImage or package | `${XDG_DATA_HOME:-~/.local/share}/cura/<version>/plugins` |
+| Linux Flatpak | `~/.var/app/com.ultimaker.cura/data/cura/<version>/plugins` |
+| macOS | `~/Library/Application Support/cura/<version>/plugins` |
+
+When both a native and a Flatpak Cura exist, the script picks the newest version and prefers the
+native one on a tie. A Flatpak Cura can only open models in folders its sandbox can see (normally
+your home folder).
 
 ## Connect a client
 
@@ -44,7 +62,8 @@ claude mcp add --transport http cura http://127.0.0.1:7789/mcp
 ```
 
 **Claude Desktop** only launches stdio servers, so use the bridge that ships in the plugin folder. It
-needs any Python 3.8+ on the PATH. In `claude_desktop_config.json`:
+needs any Python 3.8+ on the PATH (`python3` on macOS/Linux, with the plugin folder path from the table
+above). In `claude_desktop_config.json`:
 
 ```json
 {

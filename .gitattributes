@@ -1,0 +1,4 @@
+* text=auto
+*.sh text eol=lf
+cura_mcp_bridge.py text eol=lf
+*.ps1 text eol=crlf

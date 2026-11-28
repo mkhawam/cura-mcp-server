@@ -174,7 +174,10 @@ class MCPRequestHandler(BaseHTTPRequestHandler):
 
 class MCPHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = False  # on Windows SO_REUSEADDR would let two servers share the port
+    # On Windows SO_REUSEADDR lets a second server steal a port that is in use, so it stays off there
+    # (server_bind sets SO_EXCLUSIVEADDRUSE instead). On Linux/macOS it only skips TIME_WAIT sockets, which
+    # a quick "Restart server" or Cura restart would otherwise trip over.
+    allow_reuse_address = sys.platform != "win32"
 
     def __init__(self, host, port, dispatcher, token=None, logger=None):
         self.dispatcher = dispatcher
