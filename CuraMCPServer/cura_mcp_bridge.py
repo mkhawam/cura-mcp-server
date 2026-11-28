@@ -70,10 +70,14 @@ class HttpForwarder:
             headers["Authorization"] = "Bearer " + self.token
         # Wait a bit longer than the tool's own timeout (slice defaults to 600 s, load_model to 120 s).
         tool_timeout = arguments.get("timeout_s")
-        if isinstance(tool_timeout, (int, float)) and not isinstance(tool_timeout, bool):
+        if name in ("compare_variants", "optimize_orientation"):
+            # One slice per variant/orientation (up to 11), each bounded by timeout_s.
+            per_slice = float(tool_timeout) if isinstance(tool_timeout, (int, float)) else 300.0
+            timeout = per_slice * 11 + 120.0
+        elif isinstance(tool_timeout, (int, float)) and not isinstance(tool_timeout, bool):
             timeout = float(tool_timeout) + 60.0
         else:
-            timeout = {"slice": 660.0, "load_model": 180.0}.get(name, 120.0)
+            timeout = {"slice": 660.0, "load_model": 180.0, "add_printer": 180.0}.get(name, 120.0)
         request = urllib.request.Request(self.url, data=json.dumps(body).encode("utf-8"), headers=headers,
                                          method="POST")
         try:

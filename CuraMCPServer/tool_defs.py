@@ -41,6 +41,12 @@ Typical workflow:
    job progress, and send_to_printer starts a real print, so only use it after the user agreed.
 undo / redo revert changes to objects, like Ctrl+Z in Cura.
 
+Printers: search_printer_definitions finds Cura's built-in profiles; add_printer adds one, or a Custom
+FFF printer from specs when Cura doesn't know the machine; get/set_machine_settings edit build volume,
+nozzle, G-code flavor and start/end G-code. Optimising: compare_variants slices several setting
+combinations side by side; optimize_orientation finds the orientation with least support (or fastest,
+lowest, least material).
+
 Object ids are small integers from list_objects/load_model; they stay stable while Cura runs.
 Settings use Cura's internal keys (e.g. layer_height, infill_sparse_density, support_enable,
 adhesion_type). Changing settings or objects invalidates the previous slice; slice again before
@@ -622,10 +628,11 @@ TOOLS = [
         "title": "Send to printer",
         "description": (
             "STARTS A PHYSICAL PRINT. Sends the sliced job to a connected printer, e.g. through OctoPrint, exactly "
-            "like Cura's 'Print with OctoPrint' button. Depending on the OctoPrint plugin's settings the job "
-            "starts printing right away or is only uploaded. Only call this after the user has explicitly agreed "
-            "to start this print, and pass confirm=true. Requires a completed slice. Use get_printer_status first "
-            "to check the printer is connected and idle."
+            "like Cura's 'Print with OctoPrint' button. If get_printer_status shows starts_print_after_upload "
+            "(the OctoPrint plugin's default), the printer starts printing as soon as the upload finishes; with "
+            "connects_printer_automatically it even connects an offline printer first. Only call this after the "
+            "user has explicitly agreed to start this print (and the bed is clear), and pass confirm=true. "
+            "Requires a completed slice. Check get_printer_status first; stop a print with cancel_print."
         ),
         "inputSchema": {
             "type": "object",
@@ -645,6 +652,199 @@ TOOLS = [
         },
         "annotations": dict(_ann(False, destructive=True, idempotent=False, title="Send to printer"),
                             openWorldHint=True),
+    },
+    {
+        "name": "search_printer_definitions",
+        "title": "Search printer definitions",
+        "description": (
+            "Search the printer profiles that ship with Cura (hundreds of models) by name or manufacturer, e.g. "
+            "\"ender 3 v3\", \"prusa mk4\", \"bambu\". Returns definition ids for add_printer with build volume "
+            "and extruder count. If the printer isn't there, add a Custom FFF printer with add_printer + specs."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string"},
+                "manufacturer": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": _ann(True, idempotent=True, title="Search printer definitions"),
+    },
+    {
+        "name": "add_printer",
+        "title": "Add printer",
+        "description": (
+            "Add a printer to Cura and make it the active printer. Give a definition (id or exact name from "
+            "search_printer_definitions) to use Cura's built-in profile, optionally with specs to adjust it; or "
+            "give only specs to create a Custom FFF printer for a machine Cura doesn't know. specs are Machine "
+            "Settings fields, e.g. {\"machine_width\": 220, \"machine_depth\": 220, \"machine_height\": 250, "
+            "\"machine_heated_bed\": true, \"machine_center_is_zero\": false, \"machine_gcode_flavor\": "
+            "\"RepRap (Marlin/Sprinter)\", \"machine_nozzle_size\": 0.4, \"material_diameter\": 1.75, "
+            "\"machine_start_gcode\": \"...\", \"machine_end_gcode\": \"...\", \"machine_extruder_count\": 1}. "
+            "If any spec is invalid nothing is added."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "definition": {"type": "string"},
+                "name": {"type": "string", "description": "Name shown in Cura (default: the model name)."},
+                "specs": {"type": "object", "additionalProperties": True},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": _ann(False, title="Add printer"),
+    },
+    {
+        "name": "remove_printer",
+        "title": "Remove printer",
+        "description": "Delete a printer and its profiles from Cura. Can't be undone; pass confirm=true once the "
+                       "user asked for it.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "printer": {"type": "string", "description": "Printer id or name from list_printers."},
+                "confirm": {"type": "boolean", "const": True},
+            },
+            "required": ["printer", "confirm"],
+            "additionalProperties": False,
+        },
+        "annotations": _ann(False, destructive=True, idempotent=True, title="Remove printer"),
+    },
+    {
+        "name": "get_machine_settings",
+        "title": "Get machine settings",
+        "description": (
+            "The active printer's Machine Settings (Preferences > Printers > Machine Settings): build volume, "
+            "shape, origin, heated bed, G-code flavor, start/end G-code, extruder count, and per extruder the "
+            "nozzle size, filament diameter, offsets and extruder G-code."
+        ),
+        "inputSchema": _EMPTY,
+        "annotations": _ann(True, idempotent=True, title="Get machine settings"),
+    },
+    {
+        "name": "set_machine_settings",
+        "title": "Set machine settings",
+        "description": (
+            "Change the active printer's Machine Settings, stored with the printer like Cura's Machine Settings "
+            "dialog does (not as print settings). Same fields as add_printer specs. Per-extruder fields "
+            "(machine_nozzle_size, material_diameter, offsets, extruder G-code) need extruder when the printer has "
+            "several extruders."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "settings": {"type": "object", "additionalProperties": True},
+                "extruder": _EXTRUDER,
+            },
+            "required": ["settings"],
+            "additionalProperties": False,
+        },
+        "annotations": _ann(False, idempotent=True, title="Set machine settings"),
+    },
+    {
+        "name": "compare_variants",
+        "title": "Compare setting variants",
+        "description": (
+            "Slice the current build plate with several setting combinations and compare print time, filament "
+            "weight/length, cost and support time, e.g. variants [{\"name\": \"draft\", \"settings\": "
+            "{\"layer_height\": 0.28}}, {\"name\": \"strong\", \"settings\": {\"wall_line_count\": 4, "
+            "\"infill_sparse_density\": 40}}]. Each variant is applied on top of the current settings and removed "
+            "again; the user's settings are unchanged afterwards. Takes one slice per variant."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "variants": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 8,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string"},
+                            "settings": {"type": "object", "additionalProperties": True},
+                        },
+                        "required": ["settings"],
+                        "additionalProperties": False,
+                    },
+                },
+                "include_current": {"type": "boolean", "default": True,
+                                    "description": "Also slice the current settings as the baseline."},
+                "timeout_s": {"type": "number", "minimum": 5, "maximum": 3600, "default": 300,
+                              "description": "Per slice."},
+            },
+            "required": ["variants"],
+            "additionalProperties": False,
+        },
+        "annotations": _ann(False, idempotent=True, title="Compare setting variants"),
+    },
+    {
+        "name": "optimize_orientation",
+        "title": "Optimize orientation",
+        "description": (
+            "Try an object in several orientations (each face down, or more with search=extended), slice each, "
+            "and rotate it to the best one for the goal: least_support (default), fastest, lowest_height or "
+            "least_material. Returns a table of all candidates. For least_support with support off, support is "
+            "turned on just for the comparison. The final rotation is one Ctrl+Z in Cura."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": _OBJECT_ID,
+                "goal": {"type": "string", "enum": ["least_support", "fastest", "lowest_height", "least_material"],
+                         "default": "least_support"},
+                "search": {"type": "string", "enum": ["basic", "extended"], "default": "basic"},
+                "apply": {"type": "boolean", "default": True, "description": "Rotate the object to the winner."},
+                "evaluate_with_support": {"type": "boolean", "default": True},
+                "timeout_s": {"type": "number", "minimum": 5, "maximum": 3600, "default": 300,
+                              "description": "Per slice."},
+            },
+            "required": ["id"],
+            "additionalProperties": False,
+        },
+        "annotations": _ann(False, title="Optimize orientation"),
+    },
+    {
+        "name": "pause_print",
+        "title": "Pause print",
+        "description": "Pause the running print job (same as Pause in Cura's Monitor tab).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"device": {"type": "string", "description": "Output device id; default: the one printing."}},
+            "additionalProperties": False,
+        },
+        "annotations": dict(_ann(False, idempotent=True, title="Pause print"), openWorldHint=True),
+    },
+    {
+        "name": "resume_print",
+        "title": "Resume print",
+        "description": "Resume a paused print job (same as Resume in Cura's Monitor tab).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"device": {"type": "string"}},
+            "additionalProperties": False,
+        },
+        "annotations": dict(_ann(False, idempotent=True, title="Resume print"), openWorldHint=True),
+    },
+    {
+        "name": "cancel_print",
+        "title": "Cancel print",
+        "description": (
+            "Abort the running print job (same as Abort in Cura's Monitor tab). This can't be undone; pass "
+            "confirm=true once the user has asked for it."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "confirm": {"type": "boolean", "const": True},
+                "device": {"type": "string"},
+            },
+            "required": ["confirm"],
+            "additionalProperties": False,
+        },
+        "annotations": dict(_ann(False, destructive=True, idempotent=True, title="Cancel print"), openWorldHint=True),
     },
     {
         "name": "export_gcode",

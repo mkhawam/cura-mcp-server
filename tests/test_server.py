@@ -87,20 +87,20 @@ class ServerTestCase(unittest.TestCase):
         h.update(headers or {})
         return http(self.url, {"jsonrpc": "2.0", "id": self._ids, "method": method, "params": params}, h)
 
-    def call(self, name, **arguments):
-        status, _headers, body = self.rpc("tools/call", {"name": name, "arguments": arguments})
+    def call(self, tool, **arguments):
+        status, _headers, body = self.rpc("tools/call", {"name": tool, "arguments": arguments})
         self.assertEqual(status, 200, body)
         result = body["result"]
         text = next((c["text"] for c in result["content"] if c["type"] == "text"), None)
         return result, text
 
-    def ok(self, name, **arguments):
-        result, text = self.call(name, **arguments)
+    def ok(self, tool, **arguments):
+        result, text = self.call(tool, **arguments)
         self.assertFalse(result["isError"], text)
         return json.loads(text)
 
-    def err(self, name, **arguments):
-        result, text = self.call(name, **arguments)
+    def err(self, tool, **arguments):
+        result, text = self.call(tool, **arguments)
         self.assertTrue(result["isError"], text)
         return text
 
@@ -400,6 +400,15 @@ class ToolTests(ServerTestCase):
         self.assertIn("Layer Height", text)
         self.assertIn("layer_height", text)
 
+    def test_slice_retries_interrupted_slice(self):
+        self.load()
+        self.env.app.backend.interruptions = 1  # Cura cancelled the first attempt itself
+        self.assertEqual(self.ok("slice")["state"], "done")
+        self.assertEqual(self.env.app.backend.force_slice_calls, 2)
+        self.env.app.backend.interruptions = 5
+        self.assertIn("See the Cura window", self.err("slice"))
+        self.assertEqual(self.env.app.backend.force_slice_calls, 5)  # gives up after three attempts
+
     def test_slice_all_outside(self):
         self.load()
         self.ok("move_object", id=1, x=500)
@@ -592,6 +601,7 @@ class PrinterTests(ServerTestCase):
         self.assertEqual((device["type"], device["connection"]), ("octoprint", "connected"))
         self.assertEqual(device["octoprint"], {"version": "1.10.2", "printer_profile": "Ender-3 S1",
                                                "starts_print_after_upload": True,
+                                               "connects_printer_automatically": False,
                                                "asks_for_upload_options": False})
         printer = device["printers"][0]
         self.assertEqual(printer["state"], "idle")
@@ -628,12 +638,46 @@ class PrinterTests(ServerTestCase):
         self.assertEqual((job["name"], job["state"], job["progress_pct"]), ("CFFF_cube", "printing", 25.0))
         self.assertEqual(job["remaining"], "30m 0s")
 
+    def test_status_reports_real_auto_print_setting(self):
+        # Regression: the device's upload options hold a stale default until a job is sent, so the status
+        # once said "upload only" while the plugin was set to start printing (its default).
+        self.assertFalse(self.octoprint()._upload_options.autoPrint)
+        device = self.ok("get_printer_status")["devices"][0]
+        self.assertTrue(device["octoprint"]["starts_print_after_upload"])
+        self.env.global_stack.metadata["octoprint_auto_print"] = "False"
+        self.env.global_stack.metadata["octoprint_auto_connect"] = "True"
+        device = self.ok("get_printer_status")["devices"][0]
+        self.assertFalse(device["octoprint"]["starts_print_after_upload"])
+        self.assertTrue(device["octoprint"]["connects_printer_automatically"])
+
+    def test_send_warns_it_will_print(self):
+        self.sliced()
+        sent = self.ok("send_to_printer", confirm=True)
+        self.assertTrue(sent["will_start_printing"])
+        self.assertIn("WILL START PRINTING", sent["warning"])
+
     def test_send_upload_only(self):
         self.sliced()
-        self.octoprint()._upload_options.autoPrint = False
+        self.env.global_stack.metadata["octoprint_auto_print"] = "False"
         sent = self.ok("send_to_printer", confirm=True)
         self.assertEqual(sent["status"], "uploaded")
+        self.assertFalse(sent["will_start_printing"])
+        self.assertNotIn("warning", sent)
         self.assertIn("not printing", sent["note"])
+
+    def test_pause_resume_cancel(self):
+        self.assertIn("No print job is running", self.err("pause_print"))
+        self.sliced()
+        self.ok("send_to_printer", confirm=True)
+        job = self.octoprint().printers[0].activePrintJob
+        paused = self.ok("pause_print")
+        self.assertEqual(paused["printer"]["printers"][0]["job"]["state"], "paused")
+        self.assertIn("is paused", self.err("pause_print"))
+        self.ok("resume_print")
+        self.assertEqual(job.state, "printing")
+        self.assertIn("confirm=true", self.err("cancel_print", confirm=False))
+        self.ok("cancel_print", confirm=True)
+        self.assertEqual(job.state_requests, ["pause", "print", "abort"])
 
     def test_send_when_busy(self):
         self.sliced()
@@ -655,6 +699,144 @@ class PrinterTests(ServerTestCase):
         self.octoprint().connectionState = fake_cura.ConnectionState.Closed
         self.assertIn("not connected", self.err("send_to_printer", confirm=True))
         self.assertEqual(self.octoprint().requests, [])
+
+
+class MachineTests(ServerTestCase):
+    """search_printer_definitions, add_printer, remove_printer, get/set_machine_settings."""
+
+    def test_search_definitions(self):
+        found = self.ok("search_printer_definitions", query="ender 3 v3")
+        self.assertEqual([r["definition"] for r in found["results"]], ["creality_ender3v3", "creality_ender3v3se"])
+        self.assertEqual(found["results"][0]["build_volume_mm"], {"x": 220.0, "y": 220.0, "z": 250.0})
+        by_maker = self.ok("search_printer_definitions", manufacturer="creality")["results"]
+        self.assertNotIn("creality_base", [r["definition"] for r in by_maker])  # hidden base profiles
+        nothing = self.ok("search_printer_definitions", query="voron 2.4")
+        self.assertEqual(nothing["results"], [])
+        self.assertIn("Custom FFF", nothing["note"])
+
+    def test_add_known_printer(self):
+        self.assertIn("matches 2 printers", self.err("add_printer", definition="ender 3 v3"))
+        added = self.ok("add_printer", definition="Creality Ender-3 V3", name="Workshop Ender")
+        self.assertEqual(added["printer"], {"id": "Workshop Ender", "name": "Workshop Ender",
+                                            "definition": "creality_ender3v3"})
+        self.assertIn("previously My Fake Printer", added["note"])
+        self.assertEqual(self.ok("get_status")["printer"]["name"], "Workshop Ender")
+        again = self.ok("add_printer", definition="creality_ender3v3", name="Workshop Ender")
+        self.assertEqual(again["printer"]["name"], "Workshop Ender #2")  # Cura keeps names unique
+        self.assertEqual(len(self.ok("list_printers")["printers"]), 4)
+
+    def test_add_custom_printer_from_specs(self):
+        added = self.ok("add_printer", name="Big Box", specs={
+            "machine_width": 300, "machine_depth": 310, "machine_height": 400, "machine_heated_bed": True,
+            "machine_center_is_zero": True, "machine_nozzle_size": 0.6, "material_diameter": 2.85,
+            "machine_start_gcode": "G28\nG29", "machine_end_gcode": "M84"})
+        self.assertEqual(added["printer"]["definition"], "custom")
+        machine = added["machine"]
+        self.assertEqual((machine["machine_width"], machine["machine_depth"], machine["machine_height"]),
+                         (300.0, 310.0, 400.0))
+        self.assertEqual(machine["machine_start_gcode"], "G28\nG29")
+        self.assertEqual(added["extruders"][0]["machine_nozzle_size"], 0.6)
+        self.assertIn("machine_width", added["changed_from_definition"])  # stored like the Machine Settings dialog
+        stack = self.env.global_stack
+        self.assertEqual(stack.definitionChanges.values["machine_height"], 400.0)
+        self.assertEqual(stack.userChanges.values, {})  # not as print settings
+        self.assertEqual(self.ok("get_status")["printer"]["build_volume_mm"], {"x": 300.0, "y": 310.0, "z": 400.0})
+
+    def test_add_printer_is_all_or_nothing(self):
+        before = len(self.ok("list_printers")["printers"])
+        self.assertIn("allowed minimum", self.err("add_printer", specs={"machine_nozzle_size": -1}))
+        self.assertIn("not a Machine Settings field", self.err("add_printer", specs={"infill_sparse_density": 5}))
+        self.assertEqual(len(self.ok("list_printers")["printers"]), before)
+        self.assertEqual(self.ok("get_status")["printer"]["name"], "My Fake Printer")
+        self.assertIn("Give a definition", self.err("add_printer"))
+
+    def test_machine_settings(self):
+        self.ok("add_printer", name="Dual", specs={"machine_width": 250})
+        self.assertEqual(self.ok("set_machine_settings", settings={"machine_extruder_count": 2})["machine"]
+                         ["machine_extruder_count"], 2)
+        self.assertIn("pass extruder", self.err("set_machine_settings", settings={"machine_nozzle_size": 0.6}))
+        result = self.ok("set_machine_settings", settings={"machine_nozzle_size": 0.6}, extruder=1)
+        self.assertEqual([e["machine_nozzle_size"] for e in result["extruders"]], [0.4, 0.6])
+        self.ok("set_machine_settings", settings={"machine_nozzle_size": 0.8}, extruder="all")
+        self.assertEqual([e["machine_nozzle_size"] for e in self.ok("get_machine_settings")["extruders"]], [0.8, 0.8])
+        self.assertIn("1 to 8", self.err("set_machine_settings", settings={"machine_extruder_count": 9}))
+        self.ok("set_settings", settings={"gantry_height": 30})
+        shadowed = self.ok("set_machine_settings", settings={"gantry_height": 40})
+        self.assertIn("takes precedence", shadowed["warnings"][0])
+
+    def test_remove_printer(self):
+        self.ok("add_printer", definition="creality_ender3v3")
+        self.assertIn("confirm=true", self.err("remove_printer", printer="Creality Ender-3 V3", confirm=False))
+        removed = self.ok("remove_printer", printer="Creality Ender-3 V3", confirm=True)
+        self.assertEqual(removed["removed"], "Creality Ender-3 V3")
+        self.assertEqual(removed["active_printer"], "My Fake Printer")
+        self.assertIn("No printer", self.err("remove_printer", printer="nope", confirm=True))
+
+
+class OptimizeTests(ServerTestCase):
+    """compare_variants and optimize_orientation (the fake backend's estimate depends on settings/height)."""
+
+    def load(self):
+        return self.ok("load_model", path=self.model_file())["objects"]
+
+    def test_compare_variants(self):
+        self.assertIn("empty", self.err("compare_variants", variants=[{"settings": {"layer_height": 0.1}}]))
+        self.load()
+        result = self.ok("compare_variants", variants=[
+            {"name": "fine", "settings": {"layer_height": 0.1}},
+            {"settings": {"infill_sparse_density": 50}},
+            {"name": "bad", "settings": {"support_angle": 120}},
+        ])
+        current = result["current"]
+        self.assertEqual(current["print_time_s"], 3725)
+        fine, dense, bad = result["variants"]
+        self.assertEqual(fine["print_time_s"], 2 * 3725)
+        self.assertEqual(fine["time_vs_current_pct"], 100.0)
+        self.assertEqual(dense["name"], "infill_sparse_density=50")
+        self.assertAlmostEqual(dense["weight_vs_current_pct"], 30.0, delta=1.0)  # weights are rounded to 0.1 g
+        self.assertIn("allowed maximum", bad["error"])
+        self.assertEqual(result["fastest"], "infill_sparse_density=50")
+        # The user's settings are untouched and Cura ends up sliced with them.
+        for stack in [self.env.global_stack] + self.env.global_stack.extruderList:
+            self.assertEqual(stack.userChanges.values, {})
+        self.assertEqual(self.ok("get_print_estimate")["print_time_s"], 3725)
+
+    def test_compare_restores_existing_user_values(self):
+        self.load()
+        self.ok("set_settings", settings={"infill_sparse_density": 15})
+        self.ok("compare_variants", variants=[{"settings": {"infill_sparse_density": 80}}], include_current=False)
+        self.assertEqual(self.env.global_stack.extruderList[0].userChanges.values["infill_sparse_density"], 15.0)
+
+    def tall(self):
+        self.load()
+        node = self.env.app.scene.getRoot().getChildren()[0]
+        node._half = fake_cura.Vector(5, 20, 5)  # 10 x 10 x 40 mm tower
+        node._position = fake_cura.Vector(0, 20, 0)
+        return node
+
+    def test_optimize_least_support(self):
+        self.tall()
+        result = self.ok("optimize_orientation", id=1)
+        rows = {r["orientation"]: r for r in result["candidates"]}
+        self.assertEqual(rows["as is"]["height_mm"], 40.0)
+        self.assertEqual(rows["as is"]["support_time_s"], 800)  # support was on for the comparison
+        self.assertEqual(result["best"], "x +90")  # lying down: 10 mm tall, least support
+        self.assertTrue(result["applied"])
+        self.assertEqual(result["object"]["size"]["z"], 10.0)
+        self.assertEqual(result["object"]["position"]["z"], 0.0)
+        self.assertIn("off again", result["note_support"])
+        self.assertNotIn("support_enable", self.env.global_stack.userChanges.values)
+        self.assertEqual(self.ok("undo")["objects"][0]["size"]["z"], 40.0)  # one Ctrl+Z
+
+    def test_optimize_without_applying(self):
+        self.tall()
+        result = self.ok("optimize_orientation", id=1, goal="lowest_height", search="extended", apply=False)
+        self.assertEqual(len(result["candidates"]), 10)
+        self.assertFalse(result["applied"])
+        self.assertEqual(self.ok("list_objects")["objects"][0]["size"]["z"], 40.0)  # untouched
+        self.assertIn("goal must be", self.err("optimize_orientation", id=1, goal="prettiest"))
+        self.assertIn("Support is turned off", self.err("optimize_orientation", id=1,
+                                                         evaluate_with_support=False))
 
 
 class BridgeTests(ServerTestCase):

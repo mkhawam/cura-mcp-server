@@ -61,6 +61,31 @@ ROTATION_AXES = {"x": Vector(1, 0, 0), "y": Vector(0, 0, -1), "z": Vector(0, 1, 
 CAMERA_PRESETS = {"3d": ("3d", 0), "front": ("home", 0), "top": ("y", 90), "bottom": ("y", -90),
                   "left": ("x", 90), "right": ("x", -90)}
 
+# Fields of Cura's Machine Settings dialog (MachineSettingsPrinterTab.qml / MachineSettingsExtruderTab.qml).
+PRINTER_MACHINE_KEYS = [
+    "machine_width", "machine_depth", "machine_height", "machine_shape", "machine_center_is_zero",
+    "machine_heated_bed", "machine_heated_build_volume", "machine_gcode_flavor", "machine_start_gcode",
+    "machine_end_gcode", "machine_start_gcode_first", "gantry_height", "machine_head_with_fans_polygon",
+    "machine_extruder_count", "machine_extruders_share_heater", "machine_time_estimation_factor",
+    "machine_use_extruder_offset_to_offset_coords",
+]
+EXTRUDER_MACHINE_KEYS = [
+    "machine_nozzle_size", "material_diameter", "machine_nozzle_offset_x", "machine_nozzle_offset_y",
+    "machine_extruder_cooling_fan_number", "machine_extruder_prestart_code", "machine_extruder_start_code",
+    "machine_extruder_start_code_duration", "machine_extruder_end_code", "machine_extruder_end_code_duration",
+    "machine_extruder_change_duration",
+]
+
+# optimize_orientation candidates: (label, [(printer axis, degrees), ...]); the six "which face is down" poses,
+# plus 45-degree tilts for the extended search.
+ORIENTATIONS_BASIC = [
+    ("as is", []), ("x +90", [("x", 90)]), ("x -90", [("x", -90)]), ("x 180", [("x", 180)]),
+    ("y +90", [("y", 90)]), ("y -90", [("y", -90)]),
+]
+ORIENTATIONS_EXTENDED = ORIENTATIONS_BASIC + [
+    ("x +45", [("x", 45)]), ("x -45", [("x", -45)]), ("y +45", [("y", 45)]), ("y -45", [("y", -45)]),
+]
+
 # Per-object mesh types (PerObjectSettingsTool.setMeshType); "normal" means none of them.
 MESH_TYPE_KEYS = ["infill_mesh", "cutting_mesh", "support_mesh", "anti_overhang_mesh"]
 # Defaults the Per Model Settings tool gives an infill mesh so it adds no walls or skin of its own.
@@ -106,6 +131,10 @@ class _RecenterOperation(Operation):
 
     def mergeWith(self, other):  # noqa: N802 - Uranium API
         return False
+
+
+class _SliceInterrupted(ToolCallError):
+    """The backend reported Error with no reason, e.g. a slice Cura cancelled itself; worth retrying."""
 
 
 class _Raw:
@@ -1710,15 +1739,69 @@ class CuraTools:
                 value = getattr(device, attr, None)
                 if value:
                     octo[key] = value
-            options = getattr(device, "_upload_options", None)
-            if options is not None and hasattr(options, "autoPrint"):
-                octo["starts_print_after_upload"] = bool(options.autoPrint)
+            # Read the plugin's per-printer options where it reads them when a job is sent. The device's
+            # _upload_options only hold them after a send, so reading those first reported a stale default.
+            octo["starts_print_after_upload"] = self._octoprint_auto_print()
+            octo["connects_printer_automatically"] = self._octoprint_flag("octoprint_auto_connect", False)
             confirm = getattr(device, "confirmUploadOptions", None)
             if confirm is not None:
                 octo["asks_for_upload_options"] = bool(confirm)
             info["octoprint"] = octo
         info["printers"] = [self._describe_printer_model(p) for p in (device.printers or [])]
         return info
+
+    def _octoprint_flag(self, key, default):
+        """A boolean option the OctoPrint plugin stores in the printer's metadata (never credentials)."""
+        stack = self._global_stack(required=False)
+        value = stack.getMetaDataEntry(key, default) if stack is not None else default
+        if isinstance(value, str):
+            return value.strip().lower() in ("true", "1", "yes", "on")
+        return bool(value)
+
+    def _octoprint_auto_print(self):
+        # UploadOptions.configure: parseBool(getMetaDataEntry("octoprint_auto_print", True))
+        return self._octoprint_flag("octoprint_auto_print", True)
+
+    def _active_job(self, wanted):
+        """(device, printer, job) for the print job pause/resume/cancel act on."""
+        devices = self._printer_devices()
+        if wanted:
+            devices = [d for d in devices if d.getId() == wanted]
+            if not devices:
+                raise ToolCallError("No printer device %r." % wanted)
+        for device in devices:
+            printer = device.activePrinter
+            if printer is not None and printer.activePrintJob is not None:
+                return device, printer, printer.activePrintJob
+        raise ToolCallError("No print job is running on %s." % (
+            ", ".join(d.getName() for d in self._printer_devices()) or "any connected printer"))
+
+    def _control_print(self, args, state, allowed_states, verb):
+        wanted = args.get("device")
+
+        def run():
+            device, printer, job = self._active_job(wanted)
+            if job.state not in allowed_states:
+                raise ToolCallError("Can't %s: the job %r is %s." % (verb, job.name, job.state))
+            job.setState(state)  # same call as Cura's Monitor buttons; the device's controller does the rest
+            return device
+
+        device = self._main.run(run)
+        time.sleep(1.0)  # give the connection a moment to report the new state
+        return {"action": verb, "printer": self._main.run(lambda: self._describe_device(device))}
+
+    def _tool_pause_print(self, args):
+        return self._control_print(args, "pause", ("printing",), "pause")
+
+    def _tool_resume_print(self, args):
+        return self._control_print(args, "print", ("paused", "pausing"), "resume")
+
+    def _tool_cancel_print(self, args):
+        if args.get("confirm") is not True:
+            raise ToolCallError("cancel_print aborts the running print and can't be undone. Ask the user, then "
+                                "call it again with confirm=true.")
+        return self._control_print(args, "abort", ("printing", "paused", "pausing", "pre_print", "resuming"),
+                                   "cancel")
 
     def _tool_get_printer_status(self, args):
         def run():
@@ -1782,7 +1865,9 @@ class CuraTools:
             except OutputDeviceError.WriteRequestFailedError as exc:
                 raise ToolCallError("%s refused the job: %s" % (device.getName(), exc))
             options = getattr(device, "_upload_options", None)
-            auto_print = getattr(options, "autoPrint", None)
+            auto_print = getattr(options, "autoPrint", None)  # configured by requestWrite just now
+            if auto_print is None and self._is_octoprint(device):
+                auto_print = self._octoprint_auto_print()
             asks = bool(getattr(device, "confirmUploadOptions", False))
             return device.getId(), job_name, old_error, auto_print, asks, self._is_octoprint(device)
 
@@ -1790,6 +1875,10 @@ class CuraTools:
         result = {"device": device_id, "job_name": job_name}
         if auto_print is not None:
             result["starts_print_after_upload"] = bool(auto_print)
+            result["will_start_printing"] = bool(auto_print)
+            if auto_print:
+                result["warning"] = ("This job WILL START PRINTING on the printer once it is uploaded and the printer "
+                                     "is ready. Stop it with cancel_print (or Abort in Cura / OctoPrint).")
 
         def device_now():
             for device in self._printer_devices():
@@ -1850,8 +1939,9 @@ class CuraTools:
             notes = {
                 "uploading": "The upload is still running; check get_printer_status shortly.",
                 "requested": "Cura accepted the job but the upload hasn't started yet; check the Cura window.",
-                "waiting_for_printer": "OctoPrint is connecting to (or powering on) the printer; the job starts "
-                                       "when it's ready. Cura shows a message with Queue/Cancel options.",
+                "waiting_for_printer": "OctoPrint is connecting to (or powering on) the printer. The job is uploaded "
+                                       "and starts printing as soon as the printer is ready. Cura shows a "
+                                       "message with Queue/Cancel options; Cancel there stops it.",
                 "waiting_for_analysis": "OctoPrint is analysing the file before printing.",
                 "gone": "The printer device disappeared from Cura during the upload.",
                 "uploaded": "The file is on OctoPrint but not printing (the plugin is set to upload only).",
@@ -1866,6 +1956,449 @@ class CuraTools:
         device = self._main.run(device_now)
         if device is not None:
             result["printer"] = self._main.run(lambda: self._describe_device(device))
+        return result
+
+    # ================================ printer definitions and machine settings
+    @staticmethod
+    def _machine_definitions():
+        """Printer definitions Cura offers in its Add Printer list (visible machine definitions)."""
+        found = ContainerRegistry.getInstance().findDefinitionContainersMetadata(type="machine")
+        return [m for m in found if str(m.get("visible", False)).lower() == "true"]
+
+    @staticmethod
+    def _plain(value):
+        """A JSON-friendly setting value; formulas (SettingFunction) become their text."""
+        if callable(value):
+            return str(value)
+        return value
+
+    def _tool_search_printer_definitions(self, args):
+        tokens = str(args.get("query") or "").lower().replace("-", " ").split()
+        manufacturer = str(args.get("manufacturer") or "").lower()
+        limit = int(args.get("limit", 20))
+
+        def run():
+            scored = []
+            for meta in self._machine_definitions():
+                name = str(meta.get("name", meta["id"]))
+                maker = str(meta.get("manufacturer", ""))
+                # Names and ids only: matching the manufacturer too made "3" hit "Creality3D".
+                haystack = " ".join([name, meta["id"]]).lower().replace("-", " ").replace("_", " ")
+                if manufacturer and manufacturer not in maker.lower():
+                    continue
+                if tokens and not all(t in haystack for t in tokens):
+                    continue
+                low = name.lower().replace("-", " ")
+                query = " ".join(tokens)
+                rank = 0 if low == query else 1 if low.startswith(query) else 2
+                scored.append((rank, name.lower(), meta))
+            scored.sort(key=lambda item: (item[0], item[1]))
+            registry = ContainerRegistry.getInstance()
+            results = []
+            for _rank, _name, meta in scored[:limit]:
+                entry = {"definition": meta["id"], "name": meta.get("name"), "manufacturer": meta.get("manufacturer")}
+                trains = meta.get("machine_extruder_trains") or {}
+                entry["max_extruders"] = len(trains) if isinstance(trains, dict) else None
+                definitions = registry.findDefinitionContainers(id=meta["id"])
+                if definitions:
+                    volume = {axis: self._plain(definitions[0].getProperty(key, "value"))
+                              for axis, key in (("x", "machine_width"), ("y", "machine_depth"), ("z", "machine_height"))}
+                    entry["build_volume_mm"] = volume
+                results.append(entry)
+            result = {"results": results, "total_matches": len(scored)}
+            if not scored:
+                result["note"] = ("Cura has no matching printer profile. Use add_printer without a definition (Custom "
+                                  "FFF printer) and give the printer's specs.")
+            return result
+        return self._main.run(run)
+
+    def _resolve_definition(self, wanted):
+        definitions = self._machine_definitions()
+        low = wanted.strip().lower()
+        match = [m for m in definitions if m["id"] == wanted] or \
+            [m for m in definitions if str(m.get("name", "")).lower() == low]
+        if not match:
+            tokens = low.replace("-", " ").split()
+            match = [m for m in definitions if all(
+                t in (str(m.get("name", "")) + " " + str(m.get("manufacturer", ""))).lower().replace("-", " ")
+                for t in tokens)]
+        if not match:
+            raise ToolCallError("No printer definition matches %r. Use search_printer_definitions, or add a Custom "
+                                "FFF printer by giving specs without a definition." % wanted)
+        if len(match) > 1:
+            raise ToolCallError("%r matches %d printers; use one of these definition ids: %s" % (
+                wanted, len(match), ", ".join("%s (%s)" % (m["id"], m.get("name")) for m in match[:12])))
+        return match[0]
+
+    @staticmethod
+    def _definition_changes(stack):
+        """The stack's definition_changes container, created like MachineSettingsAction does if missing."""
+        from cura.Settings.CuraStackBuilder import CuraStackBuilder
+        from cura.Settings.cura_empty_instance_containers import isEmptyContainer
+        container = stack.definitionChanges
+        if isEmptyContainer(container.getId()):
+            container = CuraStackBuilder.createDefinitionChangesContainer(stack, stack.getId() + "_settings")
+        return container
+
+    def _machine_settings(self, stack):
+        printer = {}
+        for key in PRINTER_MACHINE_KEYS:
+            if stack.definition.findDefinitions(key=key):
+                printer[key] = self._plain(stack.getProperty(key, "value"))
+        extruders = []
+        for index, ext in enumerate(stack.extruderList):
+            entry = {"extruder": index}
+            for key in EXTRUDER_MACHINE_KEYS:
+                if stack.definition.findDefinitions(key=key):
+                    entry[key] = self._plain(ext.getProperty(key, "value"))
+            entry["changed_from_definition"] = sorted(ext.definitionChanges.getAllKeys())
+            extruders.append(entry)
+        return {
+            "printer": {"id": stack.getId(), "name": stack.getName(), "definition": stack.definition.getId()},
+            "machine": printer,
+            "changed_from_definition": sorted(stack.definitionChanges.getAllKeys()),
+            "extruders": extruders,
+        }
+
+    def _apply_machine_settings(self, stack, settings, extruder):
+        """Validate then write machine settings where Cura's Machine Settings dialog writes them."""
+        if not isinstance(settings, dict) or not settings:
+            raise ToolCallError("settings must be a non-empty object of machine settings")
+        extruders = stack.extruderList
+        planned_global, planned_extruder, warnings = [], [], []
+        extruder_count = None
+        for key, raw in settings.items():
+            if key == "machine_extruder_count":
+                trains = stack.definition.getMetaDataEntry("machine_extruder_trains") or {}
+                maximum = max(1, len(trains))
+                if isinstance(raw, bool) or not isinstance(raw, int) or not 1 <= raw <= maximum:
+                    raise ToolCallError("machine_extruder_count must be an integer from 1 to %d for this printer"
+                                        % maximum)
+                extruder_count = raw
+            elif key in PRINTER_MACHINE_KEYS:
+                definition = self._definition(stack, key)
+                value, value_warnings = self._convert_value(stack, stack, key, definition, raw)
+                warnings.extend(value_warnings)
+                planned_global.append((key, value))
+            elif key in EXTRUDER_MACHINE_KEYS:
+                definition = self._definition(stack, key)
+                if extruder == "all":
+                    indexes = list(range(len(extruders)))
+                elif extruder is None:
+                    if len(extruders) != 1:
+                        raise ToolCallError("%s is per extruder and this printer has %d extruders; pass extruder "
+                                            "(an index or \"all\")." % (key, len(extruders)))
+                    indexes = [0]
+                else:
+                    indexes = [self._extruder(stack, extruder)[0]]
+                for index in indexes:
+                    value, value_warnings = self._convert_value(stack, extruders[index], key, definition, raw)
+                    warnings.extend(value_warnings)
+                    planned_extruder.append((index, key, value))
+            else:
+                raise ToolCallError("%s is not a Machine Settings field. Printer fields: %s. Extruder fields: %s. "
+                                    "Use set_settings for print settings." % (
+                                        key, ", ".join(PRINTER_MACHINE_KEYS), ", ".join(EXTRUDER_MACHINE_KEYS)))
+
+        machine_manager = self._app().getMachineManager()
+        if extruder_count is not None and extruder_count != stack.getProperty("machine_extruder_count", "value"):
+            machine_manager.setActiveMachineExtruderCount(extruder_count)
+        if planned_global:
+            container = self._definition_changes(stack)
+            for key, value in planned_global:
+                container.setProperty(key, "value", value)
+        for index, key, value in planned_extruder:
+            self._definition_changes(extruders[index]).setProperty(key, "value", value)
+            if key == "material_diameter":
+                machine_manager.updateMaterialWithVariant(str(index))  # as the dialog does
+        for key in settings:
+            targets = [stack] + list(stack.extruderList)
+            if any(key in target.userChanges.getAllKeys() for target in targets):
+                warnings.append("%s also has a print-setting override (set earlier with set_settings) that takes "
+                                "precedence; remove it with reset_settings." % key)
+        # MachineSettingsAction.forceUpdate: rebuild the build volume and re-evaluate settings.
+        machine_manager.globalContainerChanged.emit()
+        if hasattr(machine_manager, "forceUpdateAllSettings"):
+            machine_manager.forceUpdateAllSettings()
+        return warnings
+
+    def _tool_get_machine_settings(self, args):
+        return self._main.run(lambda: self._machine_settings(self._global_stack()))
+
+    def _tool_set_machine_settings(self, args):
+        settings = args.get("settings")
+        extruder = args.get("extruder")
+
+        def run():
+            stack = self._global_stack()
+            warnings = self._apply_machine_settings(stack, settings, extruder)
+            result = self._machine_settings(stack)
+            if warnings:
+                result["warnings"] = warnings
+            return result
+        return self._main.run(run)
+
+    def _tool_add_printer(self, args):
+        wanted = args.get("definition")
+        name = args.get("name")
+        specs = args.get("specs") or {}
+        if not wanted and not specs:
+            raise ToolCallError("Give a definition (from search_printer_definitions) or the printer's specs for a "
+                                "Custom FFF printer.")
+        if name is not None and (not isinstance(name, str) or not name.strip()):
+            raise ToolCallError("name must be a non-empty string")
+
+        def run():
+            machine_manager = self._app().getMachineManager()
+            previous = self._global_stack(required=False)
+            previous_id = previous.getId() if previous is not None else None
+            definition_id = self._resolve_definition(wanted)["id"] if wanted else "custom"
+            if not machine_manager.addMachine(definition_id, name.strip() if name else None):
+                raise ToolCallError("Cura could not create a printer from definition %s." % definition_id)
+            stack = self._global_stack()
+            if stack.getId() == previous_id:
+                raise ToolCallError("Cura did not switch to the new printer.")
+            warnings = []
+            if specs:
+                try:
+                    warnings = self._apply_machine_settings(stack, specs, "all")
+                except ToolCallError:
+                    # All or nothing: don't leave a half-configured printer behind.
+                    machine_manager.removeMachine(stack.getId())
+                    if previous_id:
+                        machine_manager.setActiveMachine(previous_id)
+                    raise
+            result = self._machine_settings(stack)
+            result["note"] = ("The new printer is now active in Cura%s. Use set_active_printer to switch back."
+                              % (" (previously %s)" % previous.getName() if previous is not None else ""))
+            if definition_id == "custom" and not specs:
+                result["note"] += " It's a Custom FFF printer with default specs; set them with set_machine_settings."
+            if warnings:
+                result["warnings"] = warnings
+            return result
+        return self._main.run(run, timeout=120)
+
+    def _tool_remove_printer(self, args):
+        if args.get("confirm") is not True:
+            raise ToolCallError("remove_printer deletes the printer and its profiles from Cura. Ask the user, then "
+                                "call it again with confirm=true.")
+        wanted = str(args.get("printer", "")).strip()
+
+        def run():
+            stacks = ContainerRegistry.getInstance().findContainerStacks(type="machine")
+            match = [s for s in stacks if s.getId() == wanted] or [s for s in stacks if s.getName() == wanted]
+            if not match:
+                raise ToolCallError("No printer %r. Available: %s" % (wanted, ", ".join(s.getName() for s in stacks)))
+            if len(stacks) == 1:
+                raise ToolCallError("That's the only printer in Cura; add another one before removing it.")
+            removed = match[0].getName()
+            self._app().getMachineManager().removeMachine(match[0].getId())
+            active = self._global_stack(required=False)
+            return {"removed": removed, "active_printer": active.getName() if active is not None else None}
+        return self._main.run(run, timeout=120)
+
+    # ======================================================== optimisation
+    @staticmethod
+    def _estimate_row(estimate):
+        support = sum(v for k, v in estimate["time_by_feature_s"].items() if "support" in k.lower())
+        cost = sum(m.get("cost", 0) for m in estimate["materials"])
+        row = {"print_time": estimate["print_time"], "print_time_s": estimate["print_time_s"],
+               "weight_g": estimate["total_weight_g"], "length_m": estimate["total_length_m"],
+               "support_time_s": support}
+        if cost:
+            row["cost"] = _r(cost, 2)
+        return row
+
+    def _apply_user_settings(self, settings):
+        """Temporarily apply print settings; returns an undo list for _restore_user_settings. Main thread."""
+        if not isinstance(settings, dict) or not settings:
+            raise ToolCallError("each variant needs a non-empty settings object")
+        stack = self._global_stack()
+        planned = []
+        for key, raw in settings.items():
+            definition = self._definition(stack, key)
+            if definition.type == "category":
+                raise ToolCallError("%s is a category, not a setting" % key)
+            for _label, target in self._stacks_for(stack, key, None):
+                value, _warnings = self._convert_value(stack, target, key, definition, raw)
+                planned.append((target, key, value))
+        undo = []
+        for target, key, _value in planned:
+            had = key in target.userChanges.getAllKeys()
+            undo.append((target, key, had, target.userChanges.getProperty(key, "value") if had else None))
+        for target, key, value in planned:
+            target.userChanges.setProperty(key, "value", value)
+        errors = []
+        for target, key, _value in planned:
+            state = _state_name(target.getProperty(key, "validationState"))
+            if state in ("MinimumError", "MaximumError", "Invalid", "Exception"):
+                errors.append(self._validation_message(target, key, state))
+        if errors:
+            self._restore_user_settings(undo)
+            raise ToolCallError(" ".join(errors))
+        return undo
+
+    @staticmethod
+    def _restore_user_settings(undo):
+        for target, key, had, old in reversed(undo):
+            if had:
+                target.userChanges.setProperty(key, "value", old)
+            else:
+                target.userChanges.removeInstance(key)
+
+    def _tool_compare_variants(self, args):
+        variants = args.get("variants")
+        include_current = bool(args.get("include_current", True))
+        timeout = float(args.get("timeout_s", 300))
+        if not isinstance(variants, list) or not 1 <= len(variants) <= 8:
+            raise ToolCallError("variants must be a list of 1 to 8 {name, settings} objects")
+
+        def label(variant, index):
+            if isinstance(variant, dict) and variant.get("name"):
+                return str(variant["name"])
+            settings = variant.get("settings") if isinstance(variant, dict) else None
+            if isinstance(settings, dict):
+                return ", ".join("%s=%s" % item for item in settings.items())
+            return "variant %d" % (index + 1)
+
+        def require_objects():
+            if not self._top_level_nodes():
+                raise ToolCallError("The build plate is empty. Load a model first.")
+
+        self._main.run(require_objects)
+        rows = []
+        for index, variant in enumerate(variants):
+            settings = variant.get("settings") if isinstance(variant, dict) else None
+            row = {"name": label(variant, index), "settings": settings}
+            try:
+                undo = self._main.run(lambda: self._apply_user_settings(settings))
+            except ToolCallError as exc:
+                row["error"] = str(exc)
+                rows.append(row)
+                continue
+            try:
+                row.update(self._estimate_row(self._slice_and_wait(timeout)["estimate"]))
+            except ToolCallError as exc:
+                row["error"] = str(exc)
+            finally:
+                self._main.run(lambda: self._restore_user_settings(undo))
+            rows.append(row)
+
+        result = {"variants": rows}
+        if include_current:
+            # Sliced last so Cura ends up sliced with the user's own settings again.
+            try:
+                current = dict(name="current settings", **self._estimate_row(self._slice_and_wait(timeout)["estimate"]))
+            except ToolCallError as exc:
+                current = {"name": "current settings", "error": str(exc)}
+            result["current"] = current
+            if "print_time_s" in current:
+                for row in rows:
+                    if "print_time_s" in row:
+                        row["time_vs_current_pct"] = _r(100.0 * (row["print_time_s"] - current["print_time_s"])
+                                                        / max(current["print_time_s"], 1), 1)
+                        if current.get("weight_g"):
+                            row["weight_vs_current_pct"] = _r(100.0 * (row["weight_g"] - current["weight_g"])
+                                                              / current["weight_g"], 1)
+        else:
+            result["note"] = "Your settings are restored; slice again before exporting."
+        ok = [row for row in rows if "print_time_s" in row]
+        if ok:
+            result["fastest"] = min(ok, key=lambda r: r["print_time_s"])["name"]
+            result["least_material"] = min(ok, key=lambda r: r["weight_g"])["name"]
+        return result
+
+    def _tool_optimize_orientation(self, args):
+        obj_id = args.get("id")
+        goal = args.get("goal", "least_support")
+        search = args.get("search", "basic")
+        apply = bool(args.get("apply", True))
+        evaluate_support = bool(args.get("evaluate_with_support", True))
+        timeout = float(args.get("timeout_s", 300))
+        if goal not in ("least_support", "fastest", "lowest_height", "least_material"):
+            raise ToolCallError("goal must be least_support, fastest, lowest_height or least_material")
+        candidates = ORIENTATIONS_EXTENDED if search == "extended" else ORIENTATIONS_BASIC
+
+        def setup():
+            self._find_node(obj_id)
+            stack = self._global_stack()
+            if goal == "least_support" and not stack.getProperty("support_enable", "value"):
+                if not evaluate_support:
+                    raise ToolCallError("Support is turned off, so every orientation needs no support. Enable "
+                                        "support_enable or pass evaluate_with_support=true.")
+                return self._apply_user_settings({"support_enable": True})
+            return []
+
+        def place(rotations):
+            node = self._find_node(obj_id)
+            bbox = node.getBoundingBox()
+            operation = GroupedOperation()
+            for axis, degrees in rotations:
+                rotation = Quaternion.fromAngleAxis(math.radians(degrees), ROTATION_AXES[axis])
+                operation.addOperation(RotateOperation(node, rotation, rotate_around_point=node.getPosition()))
+            operation.addOperation(_RecenterOperation(node, bbox.center, drop=True))
+            return operation
+
+        def trial(rotations):
+            operation = place(rotations)
+            operation.redo()  # applied directly, not on Cura's undo stack: it's undone after measuring
+            self._update_bounds()
+            node = self._find_node(obj_id)
+            bbox = node.getBoundingBox()
+            return operation, _r(bbox.height), bool(node.isOutsideBuildArea())
+
+        def untrial(operation):
+            operation.undo()
+            self._update_bounds()
+
+        support_undo = self._main.run(setup)
+        rows = []
+        try:
+            for name, rotations in candidates:
+                row = {"orientation": name, "rotations": [{"axis": a, "degrees": d} for a, d in rotations]}
+                operation, height, outside = self._main.run(lambda: trial(rotations))
+                try:
+                    row["height_mm"] = height
+                    if outside:
+                        row["error"] = "doesn't fit the build volume in this orientation"
+                    else:
+                        row.update(self._estimate_row(self._slice_and_wait(timeout)["estimate"]))
+                except ToolCallError as exc:
+                    row["error"] = str(exc)
+                finally:
+                    self._main.run(lambda: untrial(operation))
+                rows.append(row)
+        finally:
+            if support_undo:
+                self._main.run(lambda: self._restore_user_settings(support_undo))
+
+        ok = [row for row in rows if "print_time_s" in row]
+        if not ok:
+            raise ToolCallError("No orientation could be sliced: %s" % "; ".join(
+                "%s: %s" % (r["orientation"], r.get("error")) for r in rows))
+        keys = {
+            "least_support": lambda r: (r["support_time_s"], r["print_time_s"]),
+            "fastest": lambda r: (r["print_time_s"], r["weight_g"]),
+            "lowest_height": lambda r: (r["height_mm"], r["print_time_s"]),
+            "least_material": lambda r: (r["weight_g"], r["print_time_s"]),
+        }
+        best = min(ok, key=keys[goal])
+        result = {"goal": goal, "candidates": rows, "best": best["orientation"]}
+        if support_undo:
+            result["note_support"] = "Support was turned on only while comparing orientations; it's off again."
+        rotations = [(r["axis"], r["degrees"]) for r in best["rotations"]]
+        if apply and rotations:
+            def commit():
+                place(rotations).push()  # one Ctrl+Z restores the original orientation
+                self._update_bounds()
+                return self._describe(self._find_node(obj_id))
+            result["object"] = self._main.run(commit)
+            result["applied"] = True
+            result["note"] = "The object is now in the best orientation. Slice again for its final estimate."
+        else:
+            result["applied"] = False
+            if not rotations:
+                result["note"] = "The current orientation is already the best for this goal."
         return result
 
     # ============================================================ preview
@@ -2014,7 +2547,10 @@ class CuraTools:
         return self._main.run(run)
 
     def _tool_slice(self, args):
-        timeout = float(args.get("timeout_s", 600))
+        return self._slice_and_wait(float(args.get("timeout_s", 600)))
+
+    def _slice_once(self, timeout):
+        """One slice attempt (worker thread). Raises _SliceInterrupted for an unexplained Error state."""
 
         def start():
             self._ensure_hooks()
@@ -2085,10 +2621,42 @@ class CuraTools:
                 text += " Objects outside the build area: %s." % ", ".join(
                     "%s (id %s)" % (o["name"], o["id"]) for o in outside)
             if not reasons and not error_keys:
-                text += " See the Cura window or cura.log for details."
+                # No message and no bad settings: typically a slice Cura cancelled itself (e.g. its settings
+                # check restarted slicing after a change). The caller retries these.
+                raise _SliceInterrupted(text + " See the Cura window or cura.log for details.")
             raise ToolCallError(text)
 
         return self._main.run(finish)
+
+    def _wait_for_error_check(self, timeout):
+        """Wait until Cura's MachineErrorChecker is idle; it restarts slicing when it finishes."""
+        def busy():
+            getter = getattr(self._app(), "getMachineErrorChecker", None)
+            checker = getter() if getter else None
+            if checker is None:
+                return False
+            value = getattr(checker, "needToWaitForResult", False)
+            return bool(value() if callable(value) else value)
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and self._main.run(busy):
+            time.sleep(0.2)
+
+    def _slice_and_wait(self, timeout):
+        """Slice the plate and wait. Returns {"state": "done", "estimate": ...} or raises ToolCallError."""
+        deadline = time.monotonic() + timeout
+        last = None
+        for _attempt in range(3):
+            remaining = deadline - time.monotonic()
+            if remaining <= 1:
+                break
+            self._wait_for_error_check(min(15.0, remaining))
+            try:
+                return self._slice_once(max(5.0, deadline - time.monotonic()))
+            except _SliceInterrupted as exc:
+                last = exc
+                time.sleep(1.0)
+        raise ToolCallError(str(last) if last else "Slicing did not finish within %.0f s." % timeout)
 
     def _tool_export_gcode(self, args):
         path = args.get("path")

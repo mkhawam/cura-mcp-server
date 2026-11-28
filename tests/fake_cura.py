@@ -471,7 +471,12 @@ SETTINGS = {
     "machine_center_is_zero": ("Is Center Origin", "bool", "", False, False, {}),
     "machine_gcode_flavor": ("G-code Flavor", "enum", "", "RepRap (Marlin/Sprinter)", False,
                              {"options": {"RepRap (Marlin/Sprinter)": "Marlin"}}),
-    "machine_nozzle_size": ("Nozzle Diameter", "float", "mm", 0.4, True, {}),
+    "machine_nozzle_size": ("Nozzle Diameter", "float", "mm", 0.4, True, {"minimum_value": 0.001}),
+    "machine_heated_bed": ("Has Heated Build Plate", "bool", "", True, False, {}),
+    "machine_start_gcode": ("Start G-code", "str", "", "G28 ;Home", False, {}),
+    "machine_end_gcode": ("End G-code", "str", "", "M84", False, {}),
+    "machine_extruder_count": ("Number of Extruders", "int", "", 1, False, {}),
+    "gantry_height": ("Gantry Height", "float", "mm", 25.0, False, {"minimum_value": 0}),
     "material_diameter": ("Diameter", "float", "mm", 1.75, True, {}),
     "support": ("Support", "category", "", None, False, {}),
     "infill_mesh": ("Infill Mesh", "bool", "", False, False, {}),
@@ -503,8 +508,10 @@ def _validate(value, extra):
 
 
 class DefinitionContainer:
-    def __init__(self, id_, name):
+    def __init__(self, id_, name, overrides=None, extruder_trains=1):
         self._id, self._name = id_, name
+        self._overrides = overrides or {}
+        self._trains = {str(i): "%s_extruder_%d" % (id_, i) for i in range(extruder_trains)}
         self._defs = {}
         for key, (label, type_, unit, _d, _p, extra) in SETTINGS.items():
             self._defs[key] = Definition(key, label, type_, unit, options=extra.get("options"))
@@ -514,6 +521,14 @@ class DefinitionContainer:
 
     def getName(self):  # noqa: N802
         return self._name
+
+    def getProperty(self, key, prop):  # noqa: N802
+        if prop == "value" and key in self._overrides:
+            return self._overrides[key]
+        return SETTINGS[key][3] if prop == "value" and key in SETTINGS else None
+
+    def getMetaDataEntry(self, key, default=None):  # noqa: N802
+        return self._trains if key == "machine_extruder_trains" else default
 
     def findDefinitions(self, **kwargs):  # noqa: N802
         if "key" in kwargs:
@@ -626,7 +641,9 @@ class Stack:
         self._id, self._name = id_, name
         self.definition = definition
         self.userChanges = InstanceContainer()
+        self.definitionChanges = InstanceContainer("empty_definition_changes", "empty")
         self.qualityChanges = InstanceContainer("empty_quality_changes", "empty")
+        self.metadata = {}
         self._global = global_stack
         self._position = position
         self.extruderList = []
@@ -647,7 +664,7 @@ class Stack:
     def getMetaDataEntry(self, key, default=None):  # noqa: N802
         if key == "position" and self._position is not None:
             return str(self._position)
-        return default
+        return self.metadata.get(key, default)
 
     def _validate(self, key, extra):
         return _validate(self.getProperty(key, "value"), extra)
@@ -667,7 +684,9 @@ class Stack:
                 return self.userChanges.values[key]
             if self._global is not None and (not per_extruder or key in self._global.userChanges.values):
                 return self._global.getProperty(key, "value")
-            return default
+            if key in self.definitionChanges.values:
+                return self.definitionChanges.values[key]
+            return self.definition.getProperty(key, "value")
         if prop == "settable_per_extruder":
             return per_extruder
         if prop == "type":
@@ -745,6 +764,7 @@ class Backend:
         self.backendStateChange = Signal()
         self.force_slice_calls = 0
         self.slice_delay = 0.05
+        self.interruptions = 0
 
     def setState(self, state):  # noqa: N802
         if state != self._backend_state:
@@ -762,6 +782,11 @@ class Backend:
 
         def finish():
             stack = env.global_stack
+            if self.interruptions:
+                # Like a StartSliceJob that Cura cancelled: Error with no message and no setting errors.
+                self.interruptions -= 1
+                self.setState(BackendState.Error)
+                return
             if stack.getProperty("layer_height", "value") > 0.3:
                 stack.error_keys = ["layer_height"]
                 self._error_message = FakeMessage("Unable to slice with the current settings. "
@@ -770,10 +795,17 @@ class Backend:
                 return
             stack.error_keys = []
             info = env.app.print_information
-            info.currentPrintTime = Duration(3725)
-            info._features = {"inset_0": Duration(1000), "infill": Duration(2725), "support": Duration(0)}
-            info.materialLengths = [1.234]
-            info.materialWeights = [3.68]
+            # Defaults (0.2 mm, 20 % infill, no support) give the numbers the older tests expect.
+            ext = stack.extruderList[0]
+            scale = 0.2 / stack.getProperty("layer_height", "value")
+            infill = ext.getProperty("infill_sparse_density", "value")
+            tops = [n.getBoundingBox().top for n in env.app.scene.getRoot().getChildren() if n.getBoundingBox()]
+            support = int(20 * max(tops)) if tops and stack.getProperty("support_enable", "value") else 0
+            inset, infill_time = int(1000 * scale), int(2725 * scale * (1 + (infill - 20) / 100.0))
+            info.currentPrintTime = Duration(inset + infill_time + support)
+            info._features = {"inset_0": Duration(inset), "infill": Duration(infill_time), "support": Duration(support)}
+            info.materialLengths = [1.234 * (1 + (infill - 20) / 100.0)]
+            info.materialWeights = [3.68 * (1 + (infill - 20) / 100.0)]
             info.materialCosts = [0.09]
             info.materialNames = ["PLA"]
             scene = env.app.scene
@@ -980,9 +1012,49 @@ class MachineManager:
 
     def updateMaterialWithVariant(self, position):  # noqa: N802
         ext = self._env.global_stack.extruderList[int(position)]
-        variant = ContainerTree.getInstance().machines["fake_printer"].variants[ext.variant.getName()]
+        machine = ContainerTree.getInstance().machines.get(self._env.global_stack.definition.getId())
+        if machine is None:
+            return
+        variant = machine.variants[ext.variant.getName()]
         if ext.material.getMetaDataEntry("base_file") not in variant.materials:
             self._setMaterial(position, variant.materials["generic_pla"])
+
+    globalContainerChanged = Signal()
+
+    def forceUpdateAllSettings(self):  # noqa: N802
+        pass
+
+    def addMachine(self, definition_id, name=None):  # noqa: N802
+        meta = next((m for m in MACHINE_DEFINITIONS if m["id"] == definition_id), None)
+        if meta is None:
+            return False
+        base = name or meta["name"]
+        names = {s.getName() for s in self._env.machines}
+        unique, n = base, 1
+        while unique in names:
+            n += 1
+            unique = "%s #%d" % (base, n)
+        definition = DefinitionContainer(definition_id, meta["name"], meta.get("overrides"),
+                                         len(meta["machine_extruder_trains"]))
+        stack = Stack(unique, unique, definition)
+        stack.extruderList = [Stack(unique + "_ext0", "Extruder 1", definition, stack, 0)]
+        self._env.machines.append(stack)
+        self.setActiveMachine(stack.getId())
+        return True
+
+    def removeMachine(self, machine_id):  # noqa: N802
+        self._env.machines = [s for s in self._env.machines if s.getId() != machine_id]
+        if self._env.global_stack.getId() == machine_id:
+            self._env.global_stack = self._env.machines[0]
+
+    def setActiveMachineExtruderCount(self, count):  # noqa: N802
+        stack = self._env.global_stack
+        while len(stack.extruderList) < count:
+            i = len(stack.extruderList)
+            stack.extruderList.append(Stack("%s_ext%d" % (stack.getId(), i), "Extruder %d" % (i + 1),
+                                            stack.definition, stack, i))
+        del stack.extruderList[count:]
+        stack.definitionChanges.values["machine_extruder_count"] = count
 
     def setActiveMachine(self, stack_id):  # noqa: N802
         for stack in self._env.machines:
@@ -1085,6 +1157,21 @@ class IntentManager:
         return "empty_intent"
 
 
+MACHINE_DEFINITIONS = [
+    {"id": "fake_printer", "name": "Fake Printer", "manufacturer": "Fakes Inc", "type": "machine",
+     "visible": True, "machine_extruder_trains": {"0": "fake_extruder"}},
+    {"id": "creality_ender3v3", "name": "Creality Ender-3 V3", "manufacturer": "Creality3D", "type": "machine",
+     "visible": True, "machine_extruder_trains": {"0": "creality_extruder_0"},
+     "overrides": {"machine_width": 220.0, "machine_depth": 220.0, "machine_height": 250.0}},
+    {"id": "creality_ender3v3se", "name": "Creality Ender-3 V3 SE", "manufacturer": "Creality3D", "type": "machine",
+     "visible": True, "machine_extruder_trains": {"0": "creality_extruder_0"}},
+    {"id": "creality_base", "name": "Creality Base Printer", "manufacturer": "Creality3D", "type": "machine",
+     "visible": False, "machine_extruder_trains": {"0": "creality_extruder_0"}},
+    {"id": "custom", "name": "Custom FFF printer", "manufacturer": "Custom", "type": "machine", "visible": True,
+     "machine_extruder_trains": {str(i): "custom_extruder_%d" % (i + 1) for i in range(8)}},
+]
+
+
 class ContainerRegistry:
     _instance = None
 
@@ -1093,6 +1180,16 @@ class ContainerRegistry:
         if cls._instance is None:
             cls._instance = ContainerRegistry()
         return cls._instance
+
+    def findDefinitionContainersMetadata(self, **kwargs):  # noqa: N802
+        return [dict(m) for m in MACHINE_DEFINITIONS if all(m.get(k) == v for k, v in kwargs.items())]
+
+    def findDefinitionContainers(self, **kwargs):  # noqa: N802
+        meta = next((m for m in MACHINE_DEFINITIONS if m["id"] == kwargs.get("id")), None)
+        if meta is None:
+            return []
+        return [DefinitionContainer(meta["id"], meta["name"], meta.get("overrides"),
+                                    len(meta["machine_extruder_trains"]))]
 
     def findContainerStacks(self, **kwargs):  # noqa: N802
         return list(_ENV.machines)
@@ -1128,6 +1225,18 @@ class BuildVolume:
                 continue
             node._outside = (bbox.left < -hw - 1e-6 or bbox.right > hw + 1e-6 or bbox.back < -hd - 1e-6
                              or bbox.front > hd + 1e-6 or bbox.top > h + 1e-6)
+
+
+class CuraStackBuilder:
+    @staticmethod
+    def createDefinitionChangesContainer(stack, name):  # noqa: N802
+        container = InstanceContainer(name, name)
+        stack.definitionChanges = container
+        return container
+
+
+def isEmptyContainer(container_id):  # noqa: N802
+    return container_id.startswith("empty")
 
 
 class Stage:
@@ -1254,6 +1363,12 @@ class PrintJobOutputModel:
     def __init__(self, name):
         self.name, self.state = name, "printing"
         self.timeElapsed, self.timeTotal = 600, 2400
+        self.state_requests = []
+
+    def setState(self, state):  # noqa: N802
+        assert threading.current_thread() is _ENV.main_thread
+        self.state_requests.append(state)
+        self.state = {"pause": "paused", "print": "printing", "abort": "cancelling"}[state]
 
     @property
     def progress(self):
@@ -1282,7 +1397,7 @@ class OctoPrintOutputDevice(PrinterOutputDevice):
         self.octoPrintVersion = "1.10.2"
         self.printerName = "Ender-3 S1"
         self.confirmUploadOptions = False
-        self._upload_options = types.SimpleNamespace(autoPrint=True)
+        self._upload_options = types.SimpleNamespace(autoPrint=False)  # stale default until a job is sent
         self._progress_message = None
         self._error_message = None
         self._waiting_for_printer = False
@@ -1295,6 +1410,9 @@ class OctoPrintOutputDevice(PrinterOutputDevice):
 
     def requestWrite(self, nodes, file_name=None, limit_mimetypes=False, file_handler=None, **kwargs):  # noqa: N802
         assert threading.current_thread() is self._env.main_thread
+        # Like UploadOptions.configure(): the plugin reads its options from the printer's metadata here.
+        auto = self._env.global_stack.getMetaDataEntry("octoprint_auto_print", True)
+        self._upload_options.autoPrint = str(auto).lower() in ("true", "1", "yes", "on")
         self.requests.append({"nodes": nodes, "file_name": file_name, "kwargs": kwargs})
         if self.confirmUploadOptions:
             return  # the plugin shows its upload options dialog and waits for the user
@@ -1508,6 +1626,8 @@ def install():
     _module("UM.Math.Quaternion", Quaternion=Quaternion)
     _module("UM.Math.Vector", Vector=Vector)
     _module("UM.Mesh.MeshBuilder", MeshBuilder=MeshBuilder)
+    _module("cura.Settings.CuraStackBuilder", CuraStackBuilder=CuraStackBuilder)
+    _module("cura.Settings.cura_empty_instance_containers", isEmptyContainer=isEmptyContainer)
     _module("UM.OutputDevice.OutputDeviceError", WriteRequestFailedError=WriteRequestFailedError,
             UserCanceledError=UserCanceledError, PermissionDeniedError=PermissionDeniedError,
             DeviceBusyError=DeviceBusyError)
