@@ -6,6 +6,7 @@ environment with a fake Qt main thread (a worker thread draining a queue that
 changes on a timer.
 """
 
+import configparser
 import contextlib
 import enum
 import io
@@ -13,12 +14,13 @@ import json
 import math
 import os
 import queue
+import re
+import struct
 import sys
 import tempfile
 import threading
 import types
 import zlib
-import struct
 
 
 # ---------------------------------------------------------------- utilities
@@ -493,6 +495,15 @@ SETTINGS = {
     "top_layers": ("Top Layers", "int", "", 4, True, {}),
     "bottom_layers": ("Bottom Layers", "int", "", 4, True, {}),
     "wall_thickness": ("Wall Thickness", "float", "mm", 0.8, True, {}),
+    "layer_height_0": ("Initial Layer Height", "float", "mm", 0.2, False, {"settable_per_mesh": False}),
+    "material_print_temperature": ("Printing Temperature", "float", "C", 210.0, True, {"settable_per_mesh": False}),
+    "material_flow": ("Flow", "float", "%", 100.0, True,
+                      {"minimum_value": 0.0001, "minimum_value_warning": 50, "maximum_value_warning": 150}),
+    "retraction_enable": ("Enable Retraction", "bool", "", True, True, {}),
+    "retraction_amount": ("Retraction Distance", "float", "mm", 0.8, True, {}),
+    "retraction_speed": ("Retraction Speed", "float", "mm/s", 40.0, True, {}),
+    "relative_extrusion": ("Relative Extrusion", "bool", "", False, False, {"settable_per_mesh": False}),
+    "machine_firmware_retract": ("Firmware Retraction", "bool", "", False, False, {"settable_per_mesh": False}),
 }
 
 
@@ -648,6 +659,7 @@ class Stack:
         self.definitionChanges = InstanceContainer("empty_definition_changes", "empty")
         self.qualityChanges = InstanceContainer("empty_quality_changes", "empty")
         self.metadata = {}
+        self.metaDataChanged = Signal()
         self._global = global_stack
         self._position = position
         self.extruderList = []
@@ -670,6 +682,10 @@ class Stack:
             return str(self._position)
         return self.metadata.get(key, default)
 
+    def setMetaDataEntry(self, key, value):  # noqa: N802
+        self.metadata[key] = value
+        self.metaDataChanged.emit(self)
+
     def _validate(self, key, extra):
         return _validate(self.getProperty(key, "value"), extra)
 
@@ -686,6 +702,8 @@ class Stack:
         if prop == "value":
             if key in self.userChanges.values:
                 return self.userChanges.values[key]
+            if key in self.qualityChanges.values:
+                return self.qualityChanges.values[key]
             if self._global is not None and (not per_extruder or key in self._global.userChanges.values):
                 return self._global.getProperty(key, "value")
             if key in self.definitionChanges.values:
@@ -769,6 +787,7 @@ class Backend:
         self.force_slice_calls = 0
         self.slice_delay = 0.05
         self.interruptions = 0
+        self.realistic_gcode = False
 
     def setState(self, state):  # noqa: N802
         if state != self._backend_state:
@@ -813,7 +832,14 @@ class Backend:
             info.materialCosts = [0.09]
             info.materialNames = ["PLA"]
             scene = env.app.scene
-            scene.gcode_dict = {0: fake_gcode(layers=3)}
+            if self.realistic_gcode:
+                ext = stack.extruderList[0]
+                scene.gcode_dict = {0: layered_gcode(
+                    max(tops), stack.getProperty("layer_height_0", "value"), stack.getProperty("layer_height", "value"),
+                    ext.getProperty("material_print_temperature", "value"), ext.getProperty("retraction_amount", "value"),
+                    ext.getProperty("retraction_speed", "value"))}
+            else:
+                scene.gcode_dict = {0: fake_gcode(layers=3)}
             self.setState(BackendState.Done)
 
         threading.Timer(self.slice_delay, lambda: env.app.callLater(processing)).start()
@@ -827,6 +853,64 @@ def fake_gcode(layers=3):
                       ";TYPE:FILL\nG1 X30 Y20 E3\nG1 F2700 E-5\n;TIME_ELAPSED:%d\n" % (i, 0.2 * (i + 1), 1000 * (i + 1)))
     chunks.append("M140 S0\nM84\n")
     return chunks
+
+
+def layered_gcode(top, first_layer, layer_height, temperature, retraction, retraction_speed):
+    """Absolute-extrusion G-code up to the model's top: one retraction (and prime) per layer."""
+    chunks = [";FLAVOR:Marlin\n;TIME:5000\n", "M104 S%g\nM109 S%g\nG28\nG92 E0\n" % (temperature, temperature)]
+    z, e, i = first_layer, 0.0, 0
+    feed = int(retraction_speed * 60)
+    while z <= top + 1e-6:
+        chunks.append(";LAYER:%d\nG0 F6000 X10 Y10 Z%.3f\n;TYPE:WALL-OUTER\nG1 X20 Y10 E%.5f\nG1 F%d E%.5f\n"
+                      "G0 F6000 X40 Y10\nG1 F%d E%.5f\nG1 X50 Y10 E%.5f\n;TIME_ELAPSED:%d\n"
+                      % (i, z, e + 1, feed, e + 1 - retraction, feed, e + 1, e + 2, 10 * (i + 1)))
+        e += 2
+        i += 1
+        z = round(z + layer_height, 4)
+    chunks.append("M104 S0\nM84\n")
+    return chunks
+
+
+class FakeChangeAtZ:
+    """Enough of Cura's ChangeAtZ: temperature and linear retraction changes from a height on."""
+    RETRACT = re.compile(r"^G1 F(\d+(?:\.\d+)?) E(-?\d+(?:\.\d+)?)$")
+
+    def __init__(self, settings):
+        self.settings = settings
+
+    def _value(self, flag, key):
+        return float(self.settings[key]) if self.settings.get(flag) == "True" else None
+
+    def execute(self, data):
+        target = float(self.settings.get("b_targetZ", 5))
+        temperature = self._value("i1_Change_extruderOne", "i2_extruderOne")
+        length = self._value("caz_change_retractlength", "caz_retractlength")
+        speed = self._value("caz_change_retractfeedrate", "caz_retractfeedrate")
+        out, e, active = [], 0.0, False
+        for chunk in data:
+            layer_z = re.search(r"^G0 [^\n]*Z([\d.]+)", chunk, re.M)
+            if chunk.startswith(";LAYER:") and layer_z and not active and float(layer_z.group(1)) >= target - 1e-9:
+                active = True
+                if temperature is not None:
+                    first, rest = chunk.split("\n", 1)
+                    chunk = first + "\nM104 S%g\n" % temperature + rest
+            lines = []
+            for line in chunk.split("\n"):
+                match = self.RETRACT.match(line)
+                if match:
+                    new_e = float(match.group(2))
+                    if active and new_e < e:
+                        feed = speed * 60 if speed is not None else float(match.group(1))
+                        written = e - length if length is not None else new_e
+                        line = "G1 F%g E%.5f" % (feed, written)
+                    e = new_e
+                else:
+                    extrude = re.search(r" E(-?\d+(?:\.\d+)?)", line) if line.startswith("G1 ") else None
+                    if extrude:
+                        e = float(extrude.group(1))
+                lines.append(line)
+            out.append("\n".join(lines))
+        return out
 
 
 class GCodeWriter:
@@ -844,12 +928,31 @@ class PostProcessingPlugin:
     def __init__(self):
         self._script_list = []
         self.executions = 0
+        self.restores = 0
+
+    def restore(self, stack):
+        """Like _restoreScriptInforFromMetadata: rebuild the script list from the stack's metadata."""
+        self.restores += 1
+        scripts = []
+        for entry in (stack.getMetaDataEntry("post_processing_scripts") or "").split("\n"):
+            if not entry:
+                continue
+            parser = configparser.ConfigParser(interpolation=None)
+            parser.optionxform = str
+            parser.read_string(entry.replace(r"\\\n", "\n").replace(r"\\\\", "\\\\"))
+            for section in parser.sections():
+                scripts.append(FakeChangeAtZ(dict(parser[section])) if section == "ChangeAtZ" else section)
+        self._script_list = scripts
 
     def execute(self, output_device):
         self.executions += 1
         gcode = _ENV.app.scene.gcode_dict[0]
         if ";POSTPROCESSED" not in gcode[0]:
+            for script in self._script_list:
+                if hasattr(script, "execute"):
+                    gcode = script.execute(gcode)
             gcode[0] += ";POSTPROCESSED\n"
+            _ENV.app.scene.gcode_dict[0] = gcode
 
 
 class PluginRegistry:
@@ -1022,6 +1125,9 @@ class MachineManager:
 
     @property
     def activeQualityOrQualityChangesName(self):  # noqa: N802
+        changes = self._env.global_stack.qualityChanges
+        if changes.getId() != "empty_quality_changes":
+            return changes.getName()
         return {"normal": "Normal", "draft": "Draft", "fine": "Fine"}[self.activeQualityType]
 
     @property
@@ -1036,6 +1142,10 @@ class MachineManager:
 
     def setQualityChangesGroup(self, group, no_dialog=False):  # noqa: N802
         assert no_dialog
+        containers = self._env.custom_profiles[group.name]["containers"]
+        stack = self._env.global_stack
+        for target in [stack] + stack.extruderList:
+            target.qualityChanges = containers[target.getId()]
 
     blurSettings = Signal()
 
@@ -1177,7 +1287,7 @@ class ContainerTree:
         return dict(self.groups)
 
     def getCurrentQualityChangesGroups(self):  # noqa: N802
-        return []
+        return [profile["group"] for profile in _ENV.custom_profiles.values()]
 
 
 def fetchLayerHeight(group):  # noqa: N802
@@ -1565,6 +1675,57 @@ class Scene:
         return self._root
 
 
+class QualityManagementModel:
+    """createQualityChanges / removeQualityChangesGroup like Cura's Manage Profiles model."""
+
+    def __init__(self, env):
+        self._env = env
+        self.created = []
+
+    def createQualityChanges(self, base_name, activate_after_success=False):  # noqa: N802
+        env = self._env
+        name = base_name
+        if name in env.custom_profiles or name in ("Normal", "Draft", "Fine"):
+            name = base_name + " #2"
+        stack = env.global_stack
+        containers = {}
+        for target in [stack] + stack.extruderList:
+            container = InstanceContainer("%s_%s" % (target.getId(), name.lower().replace(" ", "_")), name)
+            container.values.update(target.qualityChanges.values)
+            container.values.update(target.userChanges.values)
+            target.userChanges.clear()
+            containers[target.getId()] = container
+        group = types.SimpleNamespace(name=name, quality_type=env.app.machine_manager.activeQualityType,
+                                      intent_category="default", is_available=True)
+        env.custom_profiles[name] = {"group": group, "containers": containers}
+        self.created.append(name)
+
+    def removeQualityChangesGroup(self, group):  # noqa: N802
+        profile = self._env.custom_profiles.pop(group.name)
+        ids = {c.getId() for c in profile["containers"].values()}
+        stack = self._env.global_stack
+        for target in [stack] + stack.extruderList:
+            if target.qualityChanges.getId() in ids:
+                target.qualityChanges = InstanceContainer("empty_quality_changes", "empty")
+
+
+class ContainerManager:
+    _instance = None
+
+    @classmethod
+    def getInstance(cls):  # noqa: N802
+        if cls._instance is None:
+            cls._instance = ContainerManager()
+        return cls._instance
+
+    def updateQualityChanges(self):  # noqa: N802
+        stack = _ENV.global_stack
+        for target in [stack] + stack.extruderList:
+            target.qualityChanges.values.update(target.userChanges.values)
+            target.userChanges.clear()
+        return True
+
+
 class CuraApplication:
     _instance = None
 
@@ -1583,6 +1744,7 @@ class CuraApplication:
         self.operation_stack = OperationStack()
         self.controller = Controller(self)
         self.output_devices = OutputDeviceManager([LocalFileOutputDevice(), OctoPrintOutputDevice(env)])
+        self.quality_management_model = QualityManagementModel(env)
 
     @classmethod
     def getInstance(cls):  # noqa: N802
@@ -1633,6 +1795,9 @@ class CuraApplication:
     def getContainerRegistry(self):  # noqa: N802
         return ContainerRegistry.getInstance()
 
+    def getQualityManagementModel(self):  # noqa: N802
+        return self.quality_management_model
+
     def readLocalFile(self, url, project_mode=None, add_to_recent_files=True):  # noqa: N802
         assert threading.current_thread() is self._env.main_thread
         assert project_mode == "open_as_model"
@@ -1641,8 +1806,13 @@ class CuraApplication:
 
         def finish():
             base = path.replace("\\", "/").rsplit("/", 1)[-1]
-            node = SceneNode(base, half_extents=(10, 5, 15), file_name=path, parent=self.scene.getRoot())
-            node.translate(Vector(0, 5, 0))  # resting on the plate
+            half = (10, 5, 15)
+            bounds = stl_bounds(path) if path.lower().endswith(".stl") else None
+            if bounds:  # binary STLs (the calibration models) load with their real size
+                (x0, y0, z0), (x1, y1, z1) = bounds
+                half = ((x1 - x0) / 2.0, (z1 - z0) / 2.0, (y1 - y0) / 2.0)  # printer z is scene y
+            node = SceneNode(base, half_extents=half, file_name=path, parent=self.scene.getRoot())
+            node.translate(Vector(0, half[1], 0))  # resting on the plate
             self.fileCompleted.emit(path)
 
         threading.Timer(self.load_delay, lambda: self.callLater(finish)).start()
@@ -1674,6 +1844,20 @@ class Logger:
         cls.log(level, message, *args)
 
 
+def stl_bounds(path):
+    """Min and max corner of a binary STL, or None for an ASCII one."""
+    with open(path, "rb") as handle:
+        data = handle.read()
+    if len(data) < 84 or data.startswith(b"solid"):
+        return None
+    count = struct.unpack_from("<I", data, 80)[0]
+    points = []
+    for i in range(count):
+        values = struct.unpack_from("<12f", data, 84 + 50 * i)
+        points += [values[3 + 3 * j:6 + 3 * j] for j in range(3)]
+    return tuple(min(p[k] for p in points) for k in range(3)), tuple(max(p[k] for p in points) for k in range(3))
+
+
 class FakeCura:
     def __init__(self):
         self.queue = queue.Queue()
@@ -1684,6 +1868,9 @@ class FakeCura:
         other = Stack("other_printer_1", "Other Printer", DefinitionContainer("other", "Other"))
         other.extruderList = [Stack("ext0b", "Extruder 1", other.definition, other, 0)]
         self.machines = [self.global_stack, other]
+        self.custom_profiles = {}
+        for machine in self.machines:
+            machine.metaDataChanged.connect(self._metadata_changed)
         self.app = CuraApplication(self)
         CuraApplication._instance = self.app
         self.main_thread.start()
@@ -1694,6 +1881,11 @@ class FakeCura:
             if func is None:
                 return
             func()
+
+    def _metadata_changed(self, stack):
+        # PostProcessingPlugin listens to the active machine's metadata.
+        if stack is self.global_stack:
+            PluginRegistry.getInstance().getPluginObject("PostProcessingPlugin").restore(stack)
 
     def is_main_thread(self):
         return threading.current_thread() is self.main_thread
@@ -1766,6 +1958,7 @@ def install():
     _module("UM.Operations.ScaleOperation", ScaleOperation=ScaleOperation)
     _module("UM.Operations.TranslateOperation", TranslateOperation=TranslateOperation)
     _module("UM.PluginRegistry", PluginRegistry=PluginRegistry)
+    _module("cura.Settings.ContainerManager", ContainerManager=ContainerManager)
     _module("UM.Scene.Iterator.DepthFirstIterator", DepthFirstIterator=DepthFirstIterator)
     _module("UM.Scene.Selection", Selection=Selection)
     _module("UM.Settings.ContainerRegistry", ContainerRegistry=ContainerRegistry)
@@ -1777,6 +1970,7 @@ def install():
     _module("cura.Snapshot", Snapshot=Snapshot)
 
     PluginRegistry._instance = None
+    ContainerManager._instance = None
     ContainerTree._instance = None
     IntentManager._instance = None
     if _ENV is not None:

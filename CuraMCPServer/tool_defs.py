@@ -54,6 +54,14 @@ Watching a print and learning from it:
   optionally a webcam or phone photo). Before preparing a print, check get_print_history for this
   printer and material and reuse what worked; say which past prints your choices come from.
 
+Calibrating (when the user wants better prints with a material, or the history shows repeated defects):
+- prepare_calibration_print sets up a temperature tower, retraction tower, flow test or first-layer
+  test with values around the current settings. Do temperature first, then retraction, then flow.
+  Show the user the slice (preview_layers / get_snapshot) and send it only with their OK.
+- After it prints, ask the user (or look with get_webcam_snapshot) which band or square looks best,
+  record it with log_print(best_value=...), apply it with set_settings, and offer to keep the result
+  with save_custom_profile. clear_calibration removes the tower scripts if the print isn't sent.
+
 Printers: search_printer_definitions finds Cura's built-in profiles; add_printer adds one, or a Custom
 FFF printer from specs when Cura doesn't know the machine; get/set_machine_settings edit build volume,
 nozzle, G-code flavor and start/end G-code. Optimising: compare_variants slices several setting
@@ -479,6 +487,45 @@ TOOLS = [
         "annotations": _ann(False, idempotent=True, title="Set quality profile"),
     },
     {
+        "name": "save_custom_profile",
+        "title": "Save custom profile",
+        "description": (
+            "Save the current settings as a custom profile, like Cura's 'Create profile from current settings'. "
+            "The user's setting changes move into the profile and it becomes the active profile, so the effective "
+            "settings don't change. If name is the active custom profile, that profile is updated with the current "
+            "changes instead. Use it to keep settings that worked (e.g. after a calibration print) so they can be "
+            "reused with set_quality_profile(custom_profile=...)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "minLength": 1, "maxLength": 80,
+                         "description": "Profile name, e.g. 'Inland PLA tuned'."},
+            },
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+        "annotations": _ann(False, title="Save custom profile"),
+    },
+    {
+        "name": "delete_custom_profile",
+        "title": "Delete custom profile",
+        "description": (
+            "Delete a custom profile permanently. If it is active, the printer falls back to the built-in quality "
+            "profile without those settings. Ask the user first and pass confirm=true."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "minLength": 1},
+                "confirm": {"type": "boolean", "const": True},
+            },
+            "required": ["name", "confirm"],
+            "additionalProperties": False,
+        },
+        "annotations": _ann(False, destructive=True, title="Delete custom profile"),
+    },
+    {
         "name": "set_active_printer",
         "title": "Set active printer",
         "description": "Switch to another configured printer by id or name (from list_printers).",
@@ -831,6 +878,67 @@ TOOLS = [
         "annotations": _ann(False, title="Optimize orientation"),
     },
     {
+        "name": "prepare_calibration_print",
+        "title": "Prepare calibration print",
+        "description": (
+            "Put a calibration print on the build plate and set it up in Cura, then slice it and check the G-code. "
+            "Kinds:\n"
+            "- temperature_tower: a tower of bands, each printed at a different nozzle temperature (hottest at the "
+            "bottom). Each band has two pillars joined by a bridge, so stringing, bridging and surface quality can "
+            "be compared.\n"
+            "- retraction_tower: the same tower with a different retraction distance (or speed) per band; compare "
+            "the stringing between the pillars.\n"
+            "- flow: one square per flow rate (material_flow set per object); compare top surfaces (gaps = under-"
+            "extrusion, ridges = over-extrusion).\n"
+            "- first_layer: one-layer squares in the four corners and the centre, to check bed levelling and "
+            "first-layer squish.\n"
+            "Towers use Cura's ChangeAtZ post-processing script (one per band); they stay in Cura (visible under "
+            "Extensions > Post Processing) until clear_calibration, or until the print is sent with "
+            "send_to_printer, which removes them. The result maps each band or square to its value; the print is "
+            "recorded with that mapping when sent, so log_print(best_value=...) can store which one was best. "
+            "Use the current material and quality: the default values are centred on the current settings."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["temperature_tower", "retraction_tower", "flow", "first_layer"]},
+                "values": {
+                    "type": "array", "items": {"type": "number"}, "minItems": 2, "maxItems": 10,
+                    "description": "Values to test, bottom band first (towers) or in object order (flow). "
+                                   "Temperatures in deg C, retraction distance in mm, retraction speed in mm/s, flow "
+                                   "in %. Default: a range around the current setting.",
+                },
+                "parameter": {"type": "string", "enum": ["distance", "speed"], "default": "distance",
+                              "description": "retraction_tower only: vary the retraction distance or speed."},
+                "band_height_mm": {"type": "number", "minimum": 3, "maximum": 20, "default": 8,
+                                   "description": "Towers only: height of each band."},
+                "replace_objects": {"type": "boolean", "default": False,
+                                    "description": "Clear the build plate first if it has objects (undoable)."},
+                "slice": {"type": "boolean", "default": True,
+                          "description": "Slice and check that the changes are in the G-code."},
+                "timeout_s": {"type": "number", "minimum": 10, "maximum": 3600, "default": 600},
+            },
+            "required": ["kind"],
+            "additionalProperties": False,
+        },
+        "annotations": _ann(False, title="Prepare calibration print"),
+    },
+    {
+        "name": "clear_calibration",
+        "title": "Clear calibration",
+        "description": (
+            "Remove the post-processing scripts prepare_calibration_print added, so later prints are not changed by "
+            "them. Other post-processing scripts are kept. With remove_objects, also delete the calibration "
+            "objects from the build plate."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"remove_objects": {"type": "boolean", "default": False}},
+            "additionalProperties": False,
+        },
+        "annotations": _ann(False, idempotent=True, title="Clear calibration"),
+    },
+    {
         "name": "pause_print",
         "title": "Pause print",
         "description": "Pause the running print job (same as Pause in Cura's Monitor tab).",
@@ -932,6 +1040,9 @@ TOOLS = [
                 "notes": {"type": "string", "description": "What happened, in the user's words."},
                 "lesson": {"type": "string",
                            "description": "What to do differently next time, e.g. 'retraction 6 mm fixed stringing'."},
+                "best_value": {"type": "number",
+                               "description": "Calibration prints: the value of the band or square that came out "
+                                              "best (e.g. 205 for a temperature tower)."},
                 "job_name": {"type": "string"},
                 "photos": {"type": "array", "items": {"type": "string"},
                            "description": "Absolute paths of photos of the result (JPEG/PNG/WebP/HEIC) to keep."},

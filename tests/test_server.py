@@ -805,6 +805,28 @@ class MonitoringTests(ServerTestCase):
         # Our own query string keeps the plugin's polling callback for "job" intact.
         self.assertEqual(self.device.api_requests[-1], "job?source=cura-mcp")
 
+    def test_progress_when_octoprint_changed_the_file(self):
+        # Some OctoPrint plugins edit files on upload (e.g. a display message per layer), so OctoPrint's copy is a
+        # little bigger than Cura's G-code. Same job name and a close size: estimate the layer proportionally.
+        self.send()
+        extra = 6  # the fake G-code is tiny; stay within the 3 % tolerance
+        job = self.device.job_api()
+        job["job"]["file"]["size"] += extra
+        job["progress"]["filepos"] = self.offset(b"G1 X30", nth=2) + 2 + extra
+        self.device.job_override = job
+        progress = self.ok("get_print_progress")
+        layer = progress["layer"]
+        self.assertTrue(layer["approximate"])
+        self.assertEqual((layer["layer"], layer["z_mm"]), (2, 0.4))
+        self.assertIn("is 6 bytes larger than the G-code Cura sliced", layer["source"])
+        self.assertEqual(progress["history_id"], 1)
+
+        job["job"]["file"]["name"] = "something_else.gcode"
+        progress = self.ok("get_print_progress")
+        self.assertNotIn("layer", progress)
+        self.assertIn("layer_note", progress)
+        self.assertNotIn("history_id", progress)
+
     def test_progress_start_end_and_finished(self):
         self.send()
         self.device.filepos = 5
@@ -1091,6 +1113,170 @@ class OptimizeTests(ServerTestCase):
         self.assertIn("goal must be", self.err("optimize_orientation", id=1, goal="prettiest"))
         self.assertIn("Support is turned off", self.err("optimize_orientation", id=1,
                                                          evaluate_with_support=False))
+
+
+class CalibrationTests(ServerTestCase):
+    """save/delete_custom_profile, prepare_calibration_print, clear_calibration."""
+
+    def setUp(self):
+        super().setUp()
+        self.env.app.backend.realistic_gcode = True
+        self.device = next(d for d in self.env.app.output_devices.devices if d.getId() == "octoprint_ender")
+        self.stack = self.env.global_stack
+
+    def scripts(self):
+        return [e for e in (self.stack.getMetaDataEntry("post_processing_scripts") or "").split("\n") if e]
+
+    def test_temperature_tower(self):
+        result = self.ok("prepare_calibration_print", kind="temperature_tower")
+        self.assertEqual(result["values"], [225, 220, 215, 210, 205, 200, 195])
+        self.assertEqual(result["current"], 210.0)
+        self.assertEqual(result["post_processing_scripts_added"], 7)
+        self.assertEqual([(b["z_from_mm"], b["z_to_mm"]) for b in result["bands"][:2]], [(1.0, 9.0), (9.0, 17.0)])
+        check = result["gcode_check"]
+        self.assertTrue(check["ok"], check)
+        self.assertEqual([b["measured"] for b in check["bands"]], [[float(v)] for v in result["values"]])
+        self.assertIn("Bands from the bottom: 225 deg C at z 1-9 mm", result["how_to_read"])
+        self.assertIn("estimate", result)
+
+        objects = self.ok("list_objects")["objects"]
+        self.assertEqual([o["name"] for o in objects], ["temperature_tower.stl"])
+        self.assertEqual(objects[0]["size"], {"x": 34.0, "y": 10.0, "z": 57.0})
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp, "history", "calibration_models",
+                                                    "temperature_tower.stl")))
+        status = self.ok("get_status")
+        self.assertEqual(status["post_processing_scripts"], ["ChangeAtZ"] * 7)
+        self.assertEqual(status["calibration"], {"kind": "temperature_tower", "values": result["values"],
+                                                 "scripts_active": 7, "objects_on_plate": True})
+
+        sent = self.ok("send_to_printer", confirm=True)
+        self.assertIn("7 ChangeAtZ scripts were removed", sent["calibration_note"])
+        self.assertIn(b"M104 S225", self.device.uploaded)
+        self.assertIn(b"M104 S195", self.device.uploaded)
+        self.assertEqual(self.scripts(), [])
+        self.assertNotIn("calibration", self.ok("get_status"))
+
+        entry = self.ok("get_print_history", id=sent["history_id"])
+        self.assertEqual(entry["calibration"]["kind"], "temperature_tower")
+        self.assertEqual(len(entry["calibration"]["bands"]), 7)
+        self.assertNotIn("scripts", entry["calibration"])
+        logged = self.ok("log_print", id=sent["history_id"], outcome="success", best_value=205,
+                         lesson="205 C strings least")
+        self.assertEqual(logged["recorded"]["calibration"]["best_value"], 205)
+        logged = self.ok("log_print", id=sent["history_id"], best_value=207)
+        self.assertIn("isn't one of the tested values", logged["warnings"][0])
+        self.assertEqual(self.ok("get_print_history", query="temperature_tower")["summary"]["prints"], 1)
+        self.assertIn("best_value must be", self.err("log_print", id=1, best_value="hot"))
+
+    def test_retraction_tower(self):
+        result = self.ok("prepare_calibration_print", kind="retraction_tower", band_height_mm=5)
+        self.assertEqual((result["setting"], result["values"]), ("retraction_amount", [0.2, 0.4, 0.6, 0.8, 1, 1.2]))
+        self.assertTrue(result["gcode_check"]["ok"], result["gcode_check"])
+        self.assertEqual([b["measured"] for b in result["gcode_check"]["bands"]], [0.2, 0.4, 0.6, 0.8, 1.0, 1.2])
+
+        result = self.ok("prepare_calibration_print", kind="retraction_tower", parameter="speed",
+                         values=[20, 30, 50], replace_objects=True)
+        self.assertIn("Removed the 6 scripts of the previous calibration.", result["warnings"])
+        self.assertEqual(result["setting"], "retraction_speed")
+        self.assertEqual([b["measured"] for b in result["gcode_check"]["bands"]], [20.0, 30.0, 50.0])
+        self.assertEqual(len(self.scripts()), 3)
+        self.assertEqual(len(self.ok("list_objects")["objects"]), 1)
+
+        self.ok("clear_calibration", remove_objects=True)
+        self.ok("set_settings", settings={"relative_extrusion": True})
+        self.assertIn("absolute extrusion", self.err("prepare_calibration_print", kind="retraction_tower"))
+        self.ok("set_settings", settings={"relative_extrusion": False, "retraction_enable": False})
+        self.assertIn("Retraction is off", self.err("prepare_calibration_print", kind="retraction_tower"))
+
+    def test_check_reports_bands_that_did_not_change(self):
+        # Without a working ChangeAtZ the G-code keeps the profile's temperature: the check must say so.
+        original = fake_cura.FakeChangeAtZ.execute
+        fake_cura.FakeChangeAtZ.execute = lambda script, data: data
+        self.addCleanup(setattr, fake_cura.FakeChangeAtZ, "execute", original)
+        result = self.ok("prepare_calibration_print", kind="temperature_tower", values=[215, 210])
+        self.assertFalse(result["gcode_check"]["ok"])
+        self.assertEqual(result["gcode_check"]["bands"][1]["ok"], True)  # 210 is the profile's own value
+        self.assertIn("should use 215", result["warnings"][0])
+        self.assertIn("Don't print it", result["warnings"][0])
+
+    def test_flow_and_first_layer(self):
+        result = self.ok("prepare_calibration_print", kind="flow")
+        self.assertEqual(result["values"], [90, 95, 100, 105, 110])
+        self.assertEqual([o["position_mm"]["x"] for o in result["objects"]], [-52.0, -26.0, 0.0, 26.0, 52.0])
+        self.assertEqual(result["post_processing_scripts_added"], 0)
+        self.assertNotIn("gcode_check", result)
+        first = result["objects"][0]
+        settings = self.ok("get_object_settings", id=first["id"])
+        self.assertEqual(settings["overrides"]["material_flow"]["value"], 90)
+        self.assertEqual(first["name"], "flow_90.stl")
+
+        self.assertIn("build plate has 5 object", self.err("prepare_calibration_print", kind="first_layer"))
+        result = self.ok("prepare_calibration_print", kind="first_layer", replace_objects=True, values=[1, 2])
+        self.assertIn("values are ignored for the first-layer test.", result["warnings"])
+        self.assertEqual([s["where"] for s in result["squares"]],
+                         ["front left", "front right", "centre", "back left", "back right"])
+        objects = self.ok("list_objects")["objects"]
+        self.assertEqual(len(objects), 1)
+        self.assertEqual(objects[0]["size"], {"x": 170.0, "y": 170.0, "z": 0.2})
+
+        self.assertIn("outside the range", self.err("prepare_calibration_print", kind="flow", values=[40, 100],
+                                                     replace_objects=True))
+        self.assertIn("values must be", self.err("prepare_calibration_print", kind="flow", values=[100],
+                                                  replace_objects=True))
+        self.stack.definitionChanges.values["machine_height"] = 150.0
+        self.assertIn("more than this printer", self.err("prepare_calibration_print", kind="temperature_tower",
+                                                          band_height_mm=20, replace_objects=True,
+                                                          values=[200, 205, 210, 215, 220, 225, 230, 235, 240, 245]))
+
+    def test_guard_and_clear_keep_other_scripts(self):
+        own = "[PauseAtHeight]\\\\\\npause_height = 5\\\\\\n\\\\\\n"
+        self.stack.setMetaDataEntry("post_processing_scripts", own)
+        self.ok("prepare_calibration_print", kind="temperature_tower", values=[215, 205], slice=False)
+        self.assertEqual(len(self.scripts()), 3)
+        self.ok("load_model", path=self.model_file())
+        self.ok("slice")
+        self.assertIn("call clear_calibration first", self.err("send_to_printer", confirm=True).lower())
+        self.assertIn("clear_calibration", self.err("export_gcode", path=os.path.join(self.tmp, "x.gcode")))
+        self.assertIsNone(self.device.uploaded)
+
+        cleared = self.ok("clear_calibration", remove_objects=True)
+        self.assertEqual(cleared["removed_scripts"], 2)
+        self.assertEqual([o["name"] for o in cleared["removed_objects"]], ["temperature_tower.stl"])
+        self.assertEqual(self.scripts(), [own])
+        self.assertEqual([o["name"] for o in self.ok("list_objects")["objects"]], ["cube.stl"])
+        self.assertIn("No calibration", self.ok("clear_calibration")["note"])
+        self.ok("export_gcode", path=os.path.join(self.tmp, "x.gcode"))
+
+    def test_custom_profiles(self):
+        self.ok("set_settings", settings={"infill_sparse_density": 30, "layer_height": 0.15})
+        saved = self.ok("save_custom_profile", name="Tuned PLA")
+        self.assertEqual((saved["created"], saved["active_profile"]), ("Tuned PLA", "Tuned PLA"))
+        self.assertEqual(saved["moved_from_user_changes"], {"global": {"layer_height": 0.15},
+                                                            "extruder_0": {"infill_sparse_density": 30}})
+        self.assertEqual(saved["profile_settings"]["extruder_0"], {"infill_sparse_density": 30})
+        self.assertEqual(self.ok("get_status")["user_changed_settings"], 0)
+        self.assertEqual(self.stack.getProperty("layer_height", "value"), 0.15)
+        profiles = self.ok("list_quality_profiles")
+        self.assertEqual([(p["name"], p["active"]) for p in profiles["custom_profiles"]], [("Tuned PLA", True)])
+
+        self.ok("set_settings", settings={"infill_sparse_density": 40})
+        updated = self.ok("save_custom_profile", name="tuned pla")
+        self.assertEqual(updated["updated"], "Tuned PLA")
+        self.assertEqual(updated["profile_settings"]["extruder_0"], {"infill_sparse_density": 40})
+
+        renamed = self.ok("save_custom_profile", name="Normal")
+        self.assertEqual(renamed["created"], "Normal #2")
+        self.assertIn("already used", renamed["note"])
+        self.assertIn("no setting changes", self.ok("save_custom_profile", name="Third")["note"])
+        self.assertIn("already exists", self.err("save_custom_profile", name="Tuned PLA"))
+
+        self.assertIn("confirm=true", self.err("delete_custom_profile", name="Third", confirm=False))
+        deleted = self.ok("delete_custom_profile", name="third", confirm=True)
+        self.assertEqual((deleted["deleted"], deleted["was_active"], deleted["active_profile"]),
+                         ("Third", True, "Normal"))
+        self.ok("delete_custom_profile", name="Normal #2", confirm=True)
+        self.assertIn("No custom profile named 'Gone'", self.err("delete_custom_profile", name="Gone", confirm=True))
+        self.assertEqual([p["name"] for p in self.ok("list_quality_profiles")["custom_profiles"]], ["Tuned PLA"])
 
 
 class BridgeTests(ServerTestCase):

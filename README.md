@@ -6,7 +6,8 @@ A plugin for [UltiMaker Cura](https://ultimaker.com/software/ultimaker-cura/) 5.
 load models, arrange and transform them, read and change settings, materials and per-object
 overrides, slice, compare setting variants and orientations, inspect the layers, export G-code, add
 printers (including ones Cura doesn't know), send, pause or cancel prints on a connected printer, watch
-a print through its webcam layer by layer, and keep a print history to learn from.
+a print through its webcam layer by layer, keep a print history to learn from, run calibration prints
+and save what works as custom profiles.
 
 - Standalone and in-process: no relay service and no headless CuraEngine wrapper.
 - Standard library only, so nothing needs installing into Cura's bundled Python.
@@ -86,9 +87,9 @@ loaded." The Node alternative is `npx mcp-remote http://127.0.0.1:7789/mcp`.
 
 ## Tools
 
-46 tools. Read-only ones are marked as such to clients; destructive ones (`clear_build_plate`,
-`delete_object`, `reset_settings`, `remove_printer`, `send_to_printer`, `cancel_print`) carry the
-destructive hint, and the ones that can't be undone require `confirm: true`.
+50 tools. Read-only ones are marked as such to clients; destructive ones (`clear_build_plate`,
+`delete_object`, `reset_settings`, `remove_printer`, `delete_custom_profile`, `send_to_printer`,
+`cancel_print`) carry the destructive hint, and the ones that can't be undone require `confirm: true`.
 
 **Inspect**
 
@@ -119,6 +120,8 @@ destructive hint, and the ones that can't be undone require `confirm: true`.
 | --- | --- |
 | `set_settings`, `reset_settings` | Change or revert settings, checked by type, options and Cura's own validator |
 | `set_quality_profile` | Switch quality type and intent, or a custom profile, without Cura's keep/discard dialog |
+| `save_custom_profile` | Save the current settings as a custom profile (or update the active one), like Cura's "Create profile from current settings" |
+| `delete_custom_profile` | Delete a custom profile (needs `confirm: true`) |
 | `set_material`, `set_nozzle` | Change an extruder's material or nozzle, without the keep/discard dialog |
 | `set_object_settings` | Per-object overrides, mesh type (infill/cutting/support mesh, blocker) and extruder |
 | `add_support_blocker` | Attach a box where Cura generates no support |
@@ -161,6 +164,8 @@ destructive hint, and the ones that can't be undone require `confirm: true`.
 | `get_webcam_snapshot` | A photo from the printer's webcam, plus the progress at that moment |
 | `log_print` | Record how a print turned out: outcome, rating, defects, notes, a lesson for next time, photos |
 | `get_print_history` | Past prints with their printer, material, settings and outcome; filter by defect, material, printer |
+| `prepare_calibration_print` | Set up a temperature tower, retraction tower, flow test or first-layer test, slice it and check the G-code |
+| `clear_calibration` | Remove the calibration's post-processing scripts (and optionally its objects) |
 
 **Coordinates** are printer millimetres relative to the centre of the build plate: x right, y toward
 the back, z up. An object's position is its bounding-box centre in x/y and its bottom in z.
@@ -221,7 +226,9 @@ the same way.
 plugin's own connection, and matches that to the G-code Cura produced. You get the layer (numbered like
 `preview_layers`), its height, and what's being printed (outer wall, infill, support, ...). This works
 for jobs sent with `send_to_printer` or Cura's print button, as long as the file was sliced in the
-running Cura. For other files you get OctoPrint's percentage and time left only.
+running Cura. Some OctoPrint plugins edit a file on upload (for example to add a display message per
+layer), so OctoPrint's copy can be slightly larger; then the layer is estimated from the position in the
+file and marked `approximate`. For other files you get OctoPrint's percentage and time left only.
 
 **Camera.** `get_webcam_snapshot` grabs a frame from the webcam that OctoPrint reports and Cura shows in
 its Monitor tab (the snapshot URL if there is one, otherwise the first frame of the stream). The image
@@ -247,6 +254,35 @@ An AI client only checks when asked or on a schedule (for example Claude Code's 
 failure within minutes, not seconds. For instant failure detection, use a dedicated OctoPrint plugin
 such as Obico alongside it. Clients are told to pause a print only when you asked them to watch it, and
 never to cancel without your OK.
+
+## Calibration prints and custom profiles
+
+`prepare_calibration_print` puts a test print on an empty build plate, sets it up and slices it:
+
+| Kind | What it tests | How the values are applied |
+| --- | --- | --- |
+| `temperature_tower` | Nozzle temperature: stringing, bridging, layer bonding | One band per temperature (two pillars and a bridge), hottest at the bottom; a ChangeAtZ script per band |
+| `retraction_tower` | Retraction distance (or speed, with `parameter: "speed"`): stringing | Same tower; ChangeAtZ changes the retraction moves per band (needs absolute extrusion, no firmware retraction) |
+| `flow` | Flow rate: over- or under-extrusion on top surfaces | One square per value, `material_flow` set per object |
+| `first_layer` | Bed levelling and first-layer squish | One-layer squares in the four corners and the centre |
+
+Without `values`, it tests a range around the current setting (for example 225 to 195 °C in 5 °C
+steps for PLA at 210 °C). Values are bounded (150–300 °C, 0–10 mm, 5–100 mm/s, 50–150 %). After
+slicing, it runs the post-processing scripts on a copy of the G-code and checks that each band really
+gets its value, so a script that didn't apply is caught before anything is printed. The result maps each
+band or square to its value and says how to read the print. The generated models are saved in
+`mcp_print_history/calibration_models`.
+
+The towers' ChangeAtZ scripts are ordinary Cura post-processing scripts (visible under Extensions > Post
+Processing). They stay until the print is sent with `send_to_printer`, which removes them once they're in
+the uploaded G-code, or until `clear_calibration`. Other scripts you have are left alone. While they're
+active, `send_to_printer` and `export_gcode` refuse to process a build plate with other objects, so a
+temperature change meant for a tower can't end up in a real print.
+
+The print is recorded in the history with the band or square values. Once you've looked at it,
+`log_print(best_value=...)` stores which one was best; `set_settings` applies it and
+`save_custom_profile` keeps the tuned settings as a custom profile (it moves your setting changes into
+the profile and makes it active, like Cura's "Create profile from current settings").
 
 ## Configuration
 

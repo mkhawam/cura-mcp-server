@@ -294,7 +294,9 @@ class ToolDefsTests(unittest.TestCase):
                     "get_printer_status", "send_to_printer", "pause_print", "resume_print", "cancel_print",
                     "search_printer_definitions", "add_printer", "remove_printer", "get_machine_settings",
                     "set_machine_settings", "compare_variants", "optimize_orientation",
-                    "get_print_progress", "get_webcam_snapshot", "log_print", "get_print_history"}
+                    "get_print_progress", "get_webcam_snapshot", "log_print", "get_print_history",
+                    "save_custom_profile", "delete_custom_profile", "prepare_calibration_print",
+                    "clear_calibration"}
         self.assertEqual(set(names), expected)
         for tool in tool_defs.TOOLS:
             self.assertEqual(tool["inputSchema"]["type"], "object")

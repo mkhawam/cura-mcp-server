@@ -74,6 +74,10 @@ class HttpForwarder:
             # One slice per variant/orientation (up to 11), each bounded by timeout_s.
             per_slice = float(tool_timeout) if isinstance(tool_timeout, (int, float)) else 300.0
             timeout = per_slice * 11 + 120.0
+        elif name == "prepare_calibration_print":
+            # Loads up to 10 small models, then one slice bounded by timeout_s.
+            per_slice = float(tool_timeout) if isinstance(tool_timeout, (int, float)) else 600.0
+            timeout = per_slice + 300.0
         elif isinstance(tool_timeout, (int, float)) and not isinstance(tool_timeout, bool):
             timeout = float(tool_timeout) + 60.0
         else:

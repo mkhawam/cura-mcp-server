@@ -8,6 +8,7 @@ blocking the main thread.
 
 import base64
 import bisect
+import configparser
 import http.client
 import io
 import json
@@ -15,6 +16,7 @@ import math
 import os
 import re
 import shutil
+import struct
 import threading
 import time
 import urllib.error
@@ -103,6 +105,7 @@ PRINT_TIME_RE = re.compile(rb"^;TIME:(\d+)", re.M)
 CONTENT_LENGTH_RE = re.compile(rb"content-length:\s*(\d+)", re.I)
 CAMERA_MAX_BYTES = 8 * 1024 * 1024
 LAYER_INDEX_CACHE = 3  # G-code files kept indexed (one per print sent recently)
+SIZE_TOLERANCE = 0.03  # OctoPrint's copy of a job may differ a little in size (plugins that edit files on upload)
 
 # Effective values recorded with each print, so later prints can be compared on what mattered.
 KEY_SETTINGS = [
@@ -329,6 +332,203 @@ def _norm_path(path):
     return os.path.normcase(os.path.normpath(os.path.abspath(path)))
 
 
+# --- calibration prints
+CALIBRATION_META = "mcp_calibration"  # global stack metadata: JSON record of the calibration on the plate
+POST_PROCESSING_META = "post_processing_scripts"  # PostProcessingPlugin's script list on the global stack
+CALIBRATION_KINDS = {
+    "temperature_tower": ("material_print_temperature", "deg C"),
+    "retraction_tower": ("retraction_amount", "mm"),
+    "flow": ("material_flow", "%"),
+    "first_layer": (None, None),
+}
+TOWER_BASE_MM = 1.0       # solid base under the first band
+TOWER_PILLAR_MM = 8.0     # pillar width (x)
+TOWER_DEPTH_MM = 10.0     # tower depth (y)
+TOWER_GAP_MM = 18.0       # air gap between the pillars: the bridge span and the stringing gap
+TOWER_BRIDGE_MM = 1.0     # thickness of the bridge that tops each band
+FLOW_SQUARE_MM = 20.0
+FLOW_HEIGHT_MM = 3.0
+FLOW_SPACING_MM = 26.0
+FIRST_LAYER_SQUARE_MM = 20.0
+FIRST_LAYER_EDGE_MM = 25.0  # distance from the plate edge to the corner squares
+G_ARG_RE = re.compile(r"([A-Z])(-?\d*\.?\d+)")
+
+
+def _box_triangles(box):
+    """12 outward-facing triangles of an axis-aligned box (x0, y0, z0, x1, y1, z1), printer axes (z up)."""
+    x0, y0, z0, x1, y1, z1 = box
+
+    def v(i, j, k):
+        return (x1 if i else x0, y1 if j else y0, z1 if k else z0)
+
+    faces = [
+        ((0, 0, -1), [v(0, 0, 0), v(0, 1, 0), v(1, 1, 0), v(1, 0, 0)]),
+        ((0, 0, 1), [v(0, 0, 1), v(1, 0, 1), v(1, 1, 1), v(0, 1, 1)]),
+        ((0, -1, 0), [v(0, 0, 0), v(1, 0, 0), v(1, 0, 1), v(0, 0, 1)]),
+        ((0, 1, 0), [v(0, 1, 0), v(0, 1, 1), v(1, 1, 1), v(1, 1, 0)]),
+        ((-1, 0, 0), [v(0, 0, 0), v(0, 0, 1), v(0, 1, 1), v(0, 1, 0)]),
+        ((1, 0, 0), [v(1, 0, 0), v(1, 1, 0), v(1, 1, 1), v(1, 0, 1)]),
+    ]
+    for normal, quad in faces:
+        yield normal, (quad[0], quad[1], quad[2])
+        yield normal, (quad[0], quad[2], quad[3])
+
+
+def _write_stl(path, boxes):
+    """Binary STL made of boxes that touch but don't overlap (STL units are mm, z up)."""
+    triangles = [t for box in boxes for t in _box_triangles(box)]
+    with open(path, "wb") as handle:
+        handle.write(b"cura-mcp calibration model".ljust(80, b" "))
+        handle.write(struct.pack("<I", len(triangles)))
+        for normal, corners in triangles:
+            handle.write(struct.pack("<12fH", *(list(normal) + [c for corner in corners for c in corner] + [0])))
+
+
+def _tower_boxes(bands, band_height):
+    """Base slab, then per band two pillars topped by a bridge. Bands are stacked from z = TOWER_BASE_MM."""
+    width = 2 * TOWER_PILLAR_MM + TOWER_GAP_MM
+    boxes = [(0.0, 0.0, 0.0, width, TOWER_DEPTH_MM, TOWER_BASE_MM)]
+    for i in range(bands):
+        z0 = TOWER_BASE_MM + i * band_height
+        z_bridge = z0 + band_height - TOWER_BRIDGE_MM
+        boxes.append((0.0, 0.0, z0, TOWER_PILLAR_MM, TOWER_DEPTH_MM, z_bridge))
+        boxes.append((width - TOWER_PILLAR_MM, 0.0, z0, width, TOWER_DEPTH_MM, z_bridge))
+        boxes.append((0.0, 0.0, z_bridge, width, TOWER_DEPTH_MM, z0 + band_height))
+    return boxes
+
+
+def _script_entry(section, settings):
+    """One post-processing script as PostProcessingPlugin.writeScriptsToStack stores it."""
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.optionxform = str
+    parser.add_section(section)
+    for key, value in settings.items():
+        parser[section][key] = str(value)
+    stream = io.StringIO()
+    parser.write(stream)
+    return stream.getvalue().replace("\\\\", r"\\\\").replace("\n", r"\\\n")
+
+
+def _parse_script_entry(entry):
+    """(section, settings) of one stored script, like PostProcessingPlugin._restoreScriptInforFromMetadata."""
+    text = entry.replace(r"\\\n", "\n").replace(r"\\\\", "\\\\")
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.optionxform = str
+    try:
+        parser.read_string(text)
+    except configparser.Error:
+        return None, {}
+    for section in parser.sections():
+        return section, dict(parser[section])
+    return None, {}
+
+
+def _same_value(a, b):
+    if a is None or b is None:
+        return False
+    try:
+        return abs(float(a) - float(b)) < 1e-6
+    except (TypeError, ValueError):
+        return str(a).strip().lower() == str(b).strip().lower()
+
+
+def _gcode_layers(text):
+    """Per layer of Cura G-code (absolute extrusion): number, z, temperature and retractions.
+
+    z is the Z in effect at the layer's first extrusion; temperature is the last M104/M109 S before it;
+    retractions are (length mm, speed mm/s) of E-only moves that pull filament back.
+    """
+    layers = []
+    layer = None
+    z = None
+    e = 0.0
+    relative = False
+    temperature = None
+    for raw in text.splitlines():
+        if raw.startswith(";LAYER:"):
+            try:
+                number = int(raw[7:].strip())
+            except ValueError:
+                continue
+            layer = {"layer": number, "z": None, "temperature": None, "retractions": []}
+            layers.append(layer)
+            continue
+        line = raw.split(";", 1)[0].strip().upper()
+        if not line:
+            continue
+        command = line.split(None, 1)[0]
+        args = dict(G_ARG_RE.findall(line[len(command):]))
+        if command in ("M104", "M109") and "S" in args and args.get("T", "0") == "0":
+            temperature = float(args["S"])
+        elif command == "M82":
+            relative = False
+        elif command == "M83":
+            relative = True
+        elif command == "G92" and "E" in args:
+            e = float(args["E"])
+        elif command in ("G0", "G1", "G2", "G3"):
+            if "Z" in args:
+                z = float(args["Z"])
+            if "E" not in args:
+                continue
+            value = float(args["E"])
+            new_e = e + value if relative else value
+            moves_xy = "X" in args or "Y" in args
+            if layer is not None:
+                if moves_xy and new_e > e and layer["z"] is None:
+                    layer["z"] = z
+                    layer["temperature"] = temperature
+                elif not moves_xy and new_e < e - 1e-6:
+                    speed = float(args["F"]) / 60.0 if "F" in args else None
+                    layer["retractions"].append((round(e - new_e, 5), speed))
+            e = new_e
+    return [entry for entry in layers if entry["z"] is not None]
+
+
+def _median(values):
+    values = sorted(values)
+    if not values:
+        return None
+    middle = len(values) // 2
+    return values[middle] if len(values) % 2 else (values[middle - 1] + values[middle]) / 2.0
+
+
+def _check_bands(layers, record):
+    """Compare the post-processed G-code with the tower's bands. Returns {"ok", "bands", "problems"}."""
+    kind = record["kind"]
+    parameter = record.get("parameter")
+    report = []
+    problems = []
+    for band in record["bands"]:
+        value = band["value"]
+        # ChangeAtZ switches at the first layer whose Z reaches a band's start, so a layer ending exactly at
+        # z_to already belongs to the next band. Skip the first half millimetre to stay clear of the switch.
+        inside = [layer for layer in layers if band["z_from_mm"] + 0.5 < layer["z"] < band["z_to_mm"] - 1e-6]
+        row = {"value": value, "z_from_mm": band["z_from_mm"], "z_to_mm": band["z_to_mm"], "layers": len(inside)}
+        if not inside:
+            row["ok"] = False
+            problems.append("No layers found between z %.1f and %.1f mm." % (band["z_from_mm"], band["z_to_mm"]))
+        elif kind == "temperature_tower":
+            seen = sorted({layer["temperature"] for layer in inside if layer["temperature"] is not None})
+            row["measured"] = seen
+            row["ok"] = seen == [float(value)]
+        else:
+            pulls = [r for layer in inside for r in layer["retractions"]]
+            index = 1 if parameter == "speed" else 0
+            measured = _median([r[index] for r in pulls if r[index] is not None])
+            row["retractions"] = len(pulls)
+            if measured is None:
+                row["ok"] = not pulls and parameter != "speed" and float(value) == 0.0
+            else:
+                row["measured"] = _r(measured, 3)
+                row["ok"] = abs(measured - float(value)) <= (0.5 if parameter == "speed" else 0.02)
+        if inside and not row["ok"]:
+            problems.append("Band at z %.1f-%.1f mm should use %s but the G-code has %s." % (
+                band["z_from_mm"], band["z_to_mm"], _num(value), row.get("measured", "no retractions")))
+        report.append(row)
+    return {"ok": not problems, "bands": report, "problems": problems}
+
+
 class CuraTools:
     def __init__(self, main, server_url=lambda: ""):
         """
@@ -355,6 +555,8 @@ class CuraTools:
         self._layer_indexes = []  # recent _LayerIndex objects, newest last
         self._index_checked_seq = None  # backend state sequence when the current slice was last indexed
         self._history_lock = threading.Lock()
+        self._quality_model = None
+        self._current_index = None  # layer index of Cura's current slice, for get_print_progress
 
     # =========================================================== entry point
     def call(self, name, arguments):
@@ -599,6 +801,16 @@ class CuraTools:
             for ext in stack.extruderList:
                 changed += len(ext.userChanges.getAllKeys())
             status["user_changed_settings"] = changed
+            scripts = [_parse_script_entry(entry)[0] for entry in
+                       (stack.getMetaDataEntry(POST_PROCESSING_META) or "").split("\n") if entry]
+            if scripts:
+                status["post_processing_scripts"] = scripts
+            calibration = self._calibration_status()
+            if calibration:
+                record = calibration["record"]
+                status["calibration"] = {"kind": record["kind"], "values": record.get("values"),
+                                         "scripts_active": calibration["scripts_active"],
+                                         "objects_on_plate": calibration["on_plate"]}
         status["object_count"] = len(self._top_level_nodes())
         status["slice_state"] = STATE_NAMES.get(self._backend_state(), "unknown")
         prefs = app.getPreferences()
@@ -1961,6 +2173,8 @@ class CuraTools:
         if args.get("confirm") is not True:
             raise ToolCallError("send_to_printer starts a real print. Ask the user to confirm, then call it again "
                                 "with confirm=true.")
+        calibration = self._main.run(self._calibration_status)
+        self._check_calibration_scripts(calibration)
         context = self._main.run(self._print_context)
         result = self._send_to_printer(args)
         # Journal the print and index its layers. The G-code is read after the send because the device's
@@ -1976,6 +2190,15 @@ class CuraTools:
         except Exception as exc:  # the print was sent; don't turn a journaling problem into a failure
             Logger.logException("w", "MCP: could not record the print in the history")
             result["history_note"] = "The print was sent but couldn't be recorded in the history: %s" % exc
+        if calibration and calibration["on_plate"]:
+            # The scripts are baked into the uploaded G-code now; leaving them would change later prints.
+            removed = self._main.run(lambda: self._remove_calibration(self._global_stack()))
+            result["calibration_note"] = (
+                "This is the %s.%s Afterwards ask which %s came out best and record it with log_print(id=..., "
+                "best_value=...)." % (calibration["record"]["kind"].replace("_", " "),
+                                      " Its %d ChangeAtZ scripts were removed from Cura, so later prints aren't "
+                                      "changed." % removed if removed else "",
+                                      "band" if "tower" in calibration["record"]["kind"] else "square"))
         return result
 
     def _send_to_printer(self, args):
@@ -2857,6 +3080,8 @@ class CuraTools:
             if state != int(BackendState.Done):
                 raise ToolCallError("No completed slice to export (slice state: %s). Call slice first."
                                     % STATE_NAMES.get(state, state))
+            if post_process:
+                self._check_calibration_scripts(self._calibration_status())
             registry = PluginRegistry.getInstance()
             scripts = 0
             if post_process:
@@ -3074,30 +3299,42 @@ class CuraTools:
             seq = self._state_seq
         return seq, len(gcode), len(gcode[0]) if gcode else 0, id(gcode)
 
-    def _layer_index_for(self, size):
-        """The layer index of a G-code file of this size: one sent from here, or Cura's current slice."""
+    def _layer_index_for(self, size, file_name=None):
+        """(layer index, exact) for the file OctoPrint is printing: G-code sent from here or Cura's current slice.
+
+        exact is False when only the job name matches and the sizes are close: OctoPrint plugins can change a file
+        on upload (e.g. add a display message per layer), so its copy isn't always byte-identical to Cura's.
+        """
         with self._index_lock:
             for index in reversed(self._layer_indexes):
                 if index.size == size:
-                    return index
+                    return index, True
 
         def current():
             self._ensure_hooks()
             if self._backend_state() != int(BackendState.Done):
-                return None, None
+                return None, None, None
             signature = self._gcode_signature()
             if signature == self._index_checked_seq:
-                return None, signature  # already indexed this G-code and it didn't match
-            return self._write_gcode_text(), signature
+                return None, signature, None  # already indexed this G-code
+            return self._write_gcode_text(), signature, self._app().getPrintInformation().jobName
 
-        text, signature = self._main.run(current, timeout=120)
-        if text is None:
-            return None
-        self._index_checked_seq = signature
-        data = text.encode("utf-8")
-        if len(data) != size:
-            return None
-        return self._remember_layer_index(data, None)
+        text, signature, job_name = self._main.run(current, timeout=120)
+        if text is not None:
+            self._index_checked_seq = signature
+            self._current_index = _LayerIndex(text.encode("utf-8"), job_name)
+            if self._current_index.size == size:
+                return self._remember_layer_index(self._current_index.data, job_name), True
+        stem = os.path.splitext(os.path.basename(file_name or ""))[0].lower()
+        if stem:
+            with self._index_lock:
+                candidates = list(reversed(self._layer_indexes))
+            if self._current_index is not None:
+                candidates.append(self._current_index)
+            for index in candidates:
+                if (index.job_name or "").lower() == stem and abs(size - index.size) <= SIZE_TOLERANCE * index.size:
+                    return index, False
+        return None, False
 
     def _print_progress(self, wanted, timeout=10.0):
         def find():
@@ -3139,16 +3376,26 @@ class CuraTools:
 
         size, filepos = file_info.get("size"), progress.get("filepos")
         if size and filepos is not None:
-            index = self._layer_index_for(int(size))
-            if index is not None:
+            index, exact = self._layer_index_for(int(size), file_info.get("name"))
+            if index is not None and exact:
                 layer = index.locate(filepos)
                 layer["source"] = "the printing file matches G-code sliced in this Cura"
+                result["layer"] = layer
+            elif index is not None:
+                # Same job, slightly different size: map the position proportionally.
+                layer = index.locate(int(filepos) * index.size / float(size))
+                layer["approximate"] = True
+                layer["source"] = (
+                    "OctoPrint's copy of %s is %d bytes %s than the G-code Cura sliced (an OctoPrint plugin probably "
+                    "changed it on upload), so the layer is estimated from the position in the file and may be off "
+                    "by a layer or two." % (file_info.get("name"), abs(int(size) - index.size),
+                                            "larger" if int(size) > index.size else "smaller"))
                 result["layer"] = layer
             else:
                 result["layer_note"] = ("The file being printed wasn't sliced in this Cura session (or the plate was "
                                         "re-sliced since), so its layer can't be worked out.")
 
-        entry = self._history_find(size) if size else None
+        entry = self._history_find(size, file_info.get("name")) if size else None
         if entry is not None:
             result["history_id"] = entry["id"]
             result["history_outcome"] = entry.get("outcome")
@@ -3334,7 +3581,8 @@ class CuraTools:
             json.dump(doc, handle, indent=1, ensure_ascii=False, default=_json_default)
         os.replace(temp, path)
 
-    def _history_find(self, size):
+    def _history_find(self, size, file_name=None):
+        """The recorded print of a file: same size, else same job name and a size within SIZE_TOLERANCE."""
         try:
             with self._history_lock:
                 prints = self._history_load()["prints"]
@@ -3342,6 +3590,12 @@ class CuraTools:
             return None
         for entry in reversed(prints):
             if entry.get("file_size_bytes") == size:
+                return entry
+        stem = os.path.splitext(os.path.basename(file_name or ""))[0].lower()
+        for entry in reversed(prints):
+            recorded = entry.get("file_size_bytes")
+            close = recorded and abs(size - recorded) <= SIZE_TOLERANCE * recorded
+            if stem and close and (entry.get("job_name") or "").lower() == stem:
                 return entry
         return None
 
@@ -3378,6 +3632,9 @@ class CuraTools:
             "objects": [{"name": d["name"], "size_mm": d.get("size")}
                         for d in (self._describe(n, brief=True) for n in self._top_level_nodes())],
         }
+        record = self._calibration_record(stack)
+        if record is not None and self._calibration_on_plate(record):
+            context["calibration"] = self._calibration_public(record)
         if self._backend_state() == int(BackendState.Done):
             info = app.getPrintInformation()
             context["estimate"] = {
@@ -3419,6 +3676,10 @@ class CuraTools:
             row["estimated_time"] = estimate["print_time"]
         if entry.get("photos"):
             row["photos"] = len(entry["photos"])
+        calibration = entry.get("calibration")
+        if isinstance(calibration, dict):
+            row["calibration"] = {key: calibration.get(key) for key in ("kind", "setting", "values", "best_value")
+                                  if calibration.get(key) is not None}
         return row
 
     def _tool_log_print(self, args):
@@ -3442,6 +3703,9 @@ class CuraTools:
                 if not isinstance(value, str) or not value.strip():
                     raise ToolCallError("%s must be a non-empty string" % key)
                 texts[key] = value.strip()
+        best_value = args.get("best_value")
+        if best_value is not None and (isinstance(best_value, bool) or not isinstance(best_value, (int, float))):
+            raise ToolCallError("best_value must be a number")
         photos = args.get("photos") or []
         for path in photos:
             if not isinstance(path, str) or not os.path.isabs(path) or not os.path.isfile(path):
@@ -3471,6 +3735,14 @@ class CuraTools:
                 entry = next((p for p in doc["prints"] if p.get("id") == entry_id), None)
                 if entry is None:
                     raise ToolCallError("No recorded print #%s. get_print_history lists them." % entry_id)
+            if best_value is not None:
+                calibration = entry.get("calibration")
+                if not isinstance(calibration, dict):
+                    raise ToolCallError("best_value is for calibration prints, and print #%s isn't one." % entry["id"])
+                if calibration.get("values") and not any(_same_value(best_value, v) for v in calibration["values"]):
+                    warnings.append("%s isn't one of the tested values (%s)." % (
+                        _num(best_value), ", ".join(_num(v) for v in calibration["values"])))
+                calibration["best_value"] = best_value
             if outcome is not None:
                 entry["outcome"] = outcome
             if rating is not None:
@@ -3553,7 +3825,8 @@ class CuraTools:
                     return False
             if args.get("query"):
                 wanted = args["query"].lower()
-                text = " ".join([entry.get("job_name") or ""] + list(entry.get("notes") or [])
+                text = " ".join([entry.get("job_name") or "", (entry.get("calibration") or {}).get("kind") or ""]
+                                + list(entry.get("notes") or [])
                                 + list(entry.get("lessons") or [])
                                 + [o.get("name") or "" for o in entry.get("objects") or []]).lower()
                 if wanted not in text:
@@ -3576,3 +3849,464 @@ class CuraTools:
             },
             "prints": [self._history_row(entry) for entry in reversed(selected)][:limit],
         }
+
+    # ========================================================= custom profiles
+    def _quality_management_model(self):
+        """Cura's QualityManagementModel (the Manage Profiles dialog's model), which creates and deletes profiles."""
+        getter = getattr(self._app(), "getQualityManagementModel", None)
+        if getter is not None:
+            return getter()
+        if self._quality_model is None:
+            from cura.Machines.Models.QualityManagementModel import QualityManagementModel
+            self._quality_model = QualityManagementModel()
+        return self._quality_model
+
+    @staticmethod
+    def _custom_profile_groups(name=None):
+        groups = list(ContainerTree.getInstance().getCurrentQualityChangesGroups())
+        if name is None:
+            return groups
+        return [g for g in groups if g.name == name] or [g for g in groups if g.name.lower() == name.lower()]
+
+    @staticmethod
+    def _active_custom_profile(stack):
+        container = stack.qualityChanges
+        return None if container.getId() == "empty_quality_changes" else container.getName()
+
+    @staticmethod
+    def _stacks_by_label(stack):
+        return [("global", stack)] + [("extruder_%d" % i, e) for i, e in enumerate(stack.extruderList)]
+
+    def _custom_profile_settings(self, stack):
+        """Settings stored in the active custom profile, per stack, with their effective values."""
+        stored = {}
+        for label, target in self._stacks_by_label(stack):
+            container = target.qualityChanges
+            if container.getId() == "empty_quality_changes":
+                continue
+            keys = sorted(container.getAllKeys())
+            if keys:
+                stored[label] = {key: target.getProperty(key, "value") for key in keys}
+        return stored
+
+    def _tool_save_custom_profile(self, args):
+        name = args.get("name")
+        if not isinstance(name, str) or not name.strip():
+            raise ToolCallError("name must be a non-empty profile name")
+        name = name.strip()
+
+        def run():
+            stack = self._global_stack()
+            machine_manager = self._app().getMachineManager()
+            active = self._active_custom_profile(stack)
+            moved = {}
+            for label, target in self._stacks_by_label(stack):
+                keys = sorted(target.userChanges.getAllKeys())
+                if keys:
+                    moved[label] = {key: target.getProperty(key, "value") for key in keys}
+            result = {}
+            if active is not None and active.lower() == name.lower():
+                from cura.Settings.ContainerManager import ContainerManager
+                if not ContainerManager.getInstance().updateQualityChanges():
+                    raise ToolCallError("Cura could not update the custom profile %r (see cura.log)." % active)
+                result["updated"] = active
+            else:
+                if self._custom_profile_groups(name):
+                    raise ToolCallError(
+                        "A custom profile named %r already exists. Pick another name, or activate it with "
+                        "set_quality_profile(custom_profile=...) and save again to update it." % name)
+                before = {g.name for g in self._custom_profile_groups()}
+                self._quality_management_model().createQualityChanges(name, False)
+                created = [g for g in self._custom_profile_groups() if g.name not in before]
+                if not created:
+                    raise ToolCallError("Cura did not create the profile (see cura.log).")
+                machine_manager.setQualityChangesGroup(created[0], no_dialog=True)
+                result["created"] = created[0].name
+                if created[0].name != name:
+                    result["note"] = "Cura named it %r because %r is already used." % (created[0].name, name)
+            result["active_profile"] = machine_manager.activeQualityOrQualityChangesName
+            result["based_on_quality"] = machine_manager.activeQualityType
+            result["moved_from_user_changes"] = moved
+            result["profile_settings"] = self._custom_profile_settings(stack)
+            if not moved:
+                result.setdefault("note", "There were no setting changes to move into the profile.")
+            return result
+        return self._main.run(run)
+
+    def _tool_delete_custom_profile(self, args):
+        if args.get("confirm") is not True:
+            raise ToolCallError("delete_custom_profile deletes the profile permanently. Ask the user, then call it "
+                                "again with confirm=true.")
+        name = (args.get("name") or "").strip()
+        if not name:
+            raise ToolCallError("name must be the custom profile's name")
+
+        def run():
+            stack = self._global_stack()
+            match = self._custom_profile_groups(name)
+            if not match:
+                raise ToolCallError("No custom profile named %r. Available: %s" % (
+                    name, ", ".join(g.name for g in self._custom_profile_groups()) or "none"))
+            group = match[0]
+            was_active = self._active_custom_profile(stack) == group.name
+            self._quality_management_model().removeQualityChangesGroup(group)
+            machine_manager = self._app().getMachineManager()
+            result = {"deleted": group.name, "was_active": was_active,
+                      "active_profile": machine_manager.activeQualityOrQualityChangesName}
+            if was_active:
+                result["note"] = ("It was the active profile, so the printer now uses the built-in %s profile "
+                                  "without its settings." % machine_manager.activeQualityOrQualityChangesName)
+            return result
+        return self._main.run(run)
+
+    # ============================================================ calibration
+    def _calibration_record(self, stack):
+        raw = stack.getMetaDataEntry(CALIBRATION_META) if stack is not None else None
+        if not raw:
+            return None
+        try:
+            record = json.loads(raw)
+        except ValueError:
+            return None
+        return record if isinstance(record, dict) and record.get("kind") else None
+
+    def _calibration_on_plate(self, record):
+        """True if every object on the plate is one of the calibration's objects."""
+        wanted = {(o.get("id"), o.get("name")) for o in record.get("objects") or []}
+        nodes = self._top_level_nodes()
+        return bool(nodes) and all((node._mcp_id, node.getName()) in wanted for node in nodes)
+
+    @staticmethod
+    def _calibration_public(record):
+        keys = ("kind", "setting", "unit", "parameter", "current", "values", "bands", "objects", "squares",
+                "how_to_read", "created", "best_value")
+        return {key: record[key] for key in keys if record.get(key) is not None}
+
+    def _calibration_script_entries(self, stack, record):
+        """(all stored post-processing entries, indexes of the ones this calibration added)."""
+        entries = [entry for entry in (stack.getMetaDataEntry(POST_PROCESSING_META) or "").split("\n") if entry]
+        remaining = list(record.get("scripts") or [])
+        matched = []
+        for index, entry in enumerate(entries):
+            section, settings = _parse_script_entry(entry)
+            for signature in remaining:
+                if section == signature["section"] and all(
+                        _same_value(settings.get(key), value) for key, value in signature["settings"].items()):
+                    matched.append(index)
+                    remaining.remove(signature)
+                    break
+        return entries, matched
+
+    def _calibration_status(self):
+        """The calibration set up on the active printer, if any (main thread)."""
+        stack = self._global_stack(required=False)
+        record = self._calibration_record(stack)
+        if record is None:
+            return None
+        _entries, matched = self._calibration_script_entries(stack, record)
+        return {"record": record, "scripts_active": len(matched), "on_plate": self._calibration_on_plate(record)}
+
+    def _check_calibration_scripts(self, status):
+        if status and status["scripts_active"] and not status["on_plate"]:
+            raise ToolCallError(
+                "The %s's ChangeAtZ post-processing scripts are still active (they change %s at set heights), but "
+                "the build plate has other objects. Call clear_calibration first, or prepare_calibration_print "
+                "again." % (status["record"]["kind"].replace("_", " "), status["record"].get("setting")))
+
+    def _remove_calibration(self, stack):
+        """Remove this calibration's scripts and its record. Returns the number of scripts removed (main thread)."""
+        record = self._calibration_record(stack)
+        removed = 0
+        if record is not None:
+            entries, matched = self._calibration_script_entries(stack, record)
+            if matched:
+                stack.setMetaDataEntry(POST_PROCESSING_META,
+                                       "\n".join(entry for i, entry in enumerate(entries) if i not in matched))
+                removed = len(matched)
+        if stack.getMetaDataEntry(CALIBRATION_META):
+            stack.setMetaDataEntry(CALIBRATION_META, "")
+        return removed
+
+    def _delete_nodes(self, ids):
+        nodes = [node for node in self._top_level_nodes() if node._mcp_id in ids]
+        if nodes:
+            operation = GroupedOperation()
+            for node in nodes:
+                if Selection.isSelected(node):
+                    Selection.remove(node)
+                operation.addOperation(RemoveSceneNodeOperation(node))
+            operation.push()
+        return nodes
+
+    @staticmethod
+    def _calibration_values(kind, parameter, values, current):
+        """Validated values to test, defaulting to a range around the current setting."""
+        if kind == "temperature_tower":
+            limits, digits = (150.0, 300.0), 0
+            centre = 5 * round(float(current) / 5.0)
+            default = [centre + 15 - 5 * i for i in range(7)]
+        elif kind == "retraction_tower" and parameter == "speed":
+            limits, digits = (5.0, 100.0), 1
+            step = 10.0 if current >= 20 else 5.0
+            default = [max(5.0, float(current) + step * (i - 2)) for i in range(5)]
+            default = sorted(set(default))
+        elif kind == "retraction_tower":
+            limits, digits = (0.0, 10.0), 2
+            step = 0.2 if current <= 2 else 1.0
+            start = max(0.0, float(current) - 3 * step)
+            default = [start + step * i for i in range(6)]
+        else:  # flow
+            limits, digits = (50.0, 150.0), 1
+            default = [float(current) + 5 * (i - 2) for i in range(5)]
+        chosen = default if values is None else values
+        if not isinstance(chosen, list) or not 2 <= len(chosen) <= 10 or any(
+                isinstance(v, bool) or not isinstance(v, (int, float)) for v in chosen):
+            raise ToolCallError("values must be a list of 2 to 10 numbers")
+        out = []
+        for value in chosen:
+            if not limits[0] <= value <= limits[1]:
+                raise ToolCallError("%s is outside the range allowed for this test (%s to %s)." % (
+                    _num(value), _num(limits[0]), _num(limits[1])))
+            value = round(float(value), digits)
+            out.append(int(value) if digits == 0 or value == int(value) else value)
+        return out
+
+    def _calibration_plan(self, kind, parameter, values, band_height, replace):
+        """Validate, work out the geometry and values, and clear the way (main thread)."""
+        stack = self._global_stack()
+        ext = stack.extruderList[0] if stack.extruderList else stack
+        setting, unit = CALIBRATION_KINDS[kind]
+        warnings = []
+        if kind == "retraction_tower":
+            if parameter == "speed":
+                setting, unit = "retraction_speed", "mm/s"
+            if not ext.getProperty("retraction_enable", "value"):
+                raise ToolCallError("Retraction is off (retraction_enable). Turn it on with set_settings first.")
+            if stack.getProperty("relative_extrusion", "value"):
+                raise ToolCallError("The retraction tower needs absolute extrusion: ChangeAtZ can't change "
+                                    "retractions when relative_extrusion is on.")
+            if stack.getProperty("machine_firmware_retract", "value"):
+                raise ToolCallError("This printer uses firmware retraction (G10/G11), which ChangeAtZ's linear mode "
+                                    "can't change.")
+        plan = {"kind": kind, "setting": setting, "unit": unit, "warnings": warnings, "files": []}
+        if kind == "retraction_tower":
+            plan["parameter"] = parameter
+        width = stack.getProperty("machine_width", "value")
+        depth = stack.getProperty("machine_depth", "value")
+        height = stack.getProperty("machine_height", "value")
+
+        if kind == "first_layer":
+            if values is not None:
+                warnings.append("values are ignored for the first-layer test.")
+            layer = float(stack.getProperty("layer_height_0", "value"))
+            half = FIRST_LAYER_SQUARE_MM / 2.0
+            if stack.getProperty("machine_shape", "value") == "elliptic":
+                radius = min(width, depth) / 2.0 - FIRST_LAYER_EDGE_MM - half
+                dx = dy = radius / math.sqrt(2.0)
+            else:
+                dx = width / 2.0 - FIRST_LAYER_EDGE_MM - half
+                dy = depth / 2.0 - FIRST_LAYER_EDGE_MM - half
+            if dx < FIRST_LAYER_SQUARE_MM or dy < FIRST_LAYER_SQUARE_MM:
+                raise ToolCallError("The build plate is too small for the first-layer test.")
+            spots = [("front left", -dx, -dy), ("front right", dx, -dy), ("centre", 0.0, 0.0),
+                     ("back left", -dx, dy), ("back right", dx, dy)]
+            boxes = [(x - half, y - half, 0.0, x + half, y + half, layer) for _n, x, y in spots]
+            plan["files"].append({"file": "first_layer_test.stl", "boxes": boxes, "x": 0.0, "y": 0.0})
+            plan["squares"] = [{"where": n, "x_mm": _r(x, 1), "y_mm": _r(y, 1)} for n, x, y in spots]
+            plan["how_to_read"] = (
+                "Five one-layer squares (%s mm thick): front left, front right, centre, back left, back right. "
+                "Good: lines squished into a smooth, closed surface. Gaps between lines or round, loose lines: the "
+                "nozzle is too high there. Rough, ploughed or see-through ridges: too low. Adjust the bed screws "
+                "(or Z offset) where the squares differ, then print it again." % _num(layer))
+            return self._clear_for_calibration(stack, plan, replace)
+
+        current = ext.getProperty(setting, "value")
+        plan["current"] = current
+        plan["values"] = self._calibration_values(kind, parameter, values, current)
+        if kind == "flow":
+            count = len(plan["values"])
+            columns = min(5, count)
+            rows = int(math.ceil(count / float(columns)))
+            if columns * FLOW_SPACING_MM > width - 10 or rows * FLOW_SPACING_MM > depth - 10:
+                raise ToolCallError("The flow squares don't fit on this build plate; test fewer values.")
+            half = FLOW_SQUARE_MM / 2.0
+            for i, value in enumerate(plan["values"]):
+                row, column = divmod(i, columns)
+                in_row = min(columns, count - row * columns)
+                plan["files"].append({
+                    "file": "flow_%s.stl" % _num(value), "value": value,
+                    "boxes": [(-half, -half, 0.0, half, half, FLOW_HEIGHT_MM)],
+                    "x": (column - (in_row - 1) / 2.0) * FLOW_SPACING_MM,
+                    "y": (row - (rows - 1) / 2.0) * FLOW_SPACING_MM,
+                    "object_settings": {"material_flow": value},
+                })
+            plan["how_to_read"] = (
+                "One square per flow rate, front row left to right, then the next row back (%s %%). Look at the top "
+                "surfaces: gaps between lines mean under-extrusion, ridges or a rough, raised surface mean "
+                "over-extrusion. Pick the smoothest closed surface and set material_flow to it."
+                % ", ".join(_num(v) for v in plan["values"]))
+            return self._clear_for_calibration(stack, plan, replace)
+
+        # Towers.
+        count = len(plan["values"])
+        total = TOWER_BASE_MM + count * band_height
+        if total > height - 1:
+            raise ToolCallError("A %d-band tower is %.0f mm tall, more than this printer's %.0f mm. Use fewer values "
+                                "or a lower band_height_mm." % (count, total, height))
+        plan["bands"] = [{"value": value, "z_from_mm": _r(TOWER_BASE_MM + i * band_height, 3),
+                          "z_to_mm": _r(TOWER_BASE_MM + (i + 1) * band_height, 3)}
+                         for i, value in enumerate(plan["values"])]
+        plan["files"].append({"file": kind + ".stl", "boxes": _tower_boxes(count, band_height), "x": 0.0, "y": 0.0})
+        scripts = []
+        for band in plan["bands"]:
+            settings = {"caz_enabled": True, "a_trigger": "height", "b_targetZ": band["z_from_mm"],
+                        "c_behavior": "keep_value", "caz_output_to_display": True}
+            if kind == "temperature_tower":
+                settings.update({"i1_Change_extruderOne": True, "i2_extruderOne": band["value"]})
+            elif parameter == "speed":
+                settings.update({"caz_change_retract": True, "caz_retractstyle": "linear",
+                                 "caz_change_retractfeedrate": True, "caz_retractfeedrate": band["value"]})
+            else:
+                settings.update({"caz_change_retract": True, "caz_retractstyle": "linear",
+                                 "caz_change_retractlength": True, "caz_retractlength": band["value"]})
+            scripts.append({"section": "ChangeAtZ", "settings": settings})
+        plan["scripts"] = scripts
+        bands_text = "; ".join("%s %s at z %s-%s mm" % (_num(b["value"]), unit, _num(b["z_from_mm"]),
+                                                       _num(b["z_to_mm"])) for b in plan["bands"])
+        if kind == "temperature_tower":
+            plan["how_to_read"] = (
+                "Bands from the bottom: %s. Each band ends in a bridge between the two pillars. Pick the band with "
+                "the least stringing between the pillars, a clean bridge and a smooth surface; hotter bands string "
+                "more, colder ones bond worse (try snapping the tower: weak bands break). Then set "
+                "material_print_temperature to it. The printer's display shows the band's value." % bands_text)
+        else:
+            plan["how_to_read"] = (
+                "Bands from the bottom: %s. Look at the strings between the two pillars: pick the lowest value "
+                "with no (or only wispy) strings. Too much retraction can grind the filament or leave gaps. Then "
+                "set %s to it." % (bands_text, setting))
+        return self._clear_for_calibration(stack, plan, replace)
+
+    def _clear_for_calibration(self, stack, plan, replace):
+        nodes = self._top_level_nodes()
+        if nodes and not replace:
+            raise ToolCallError("The build plate has %d object(s). Pass replace_objects=true to clear it (undoable "
+                                "with undo), or clear it yourself first." % len(nodes))
+        removed = self._remove_calibration(stack)
+        if removed:
+            plan["warnings"].append("Removed the %d scripts of the previous calibration." % removed)
+        if nodes:
+            self._app().deleteAll()
+        return plan
+
+    def _install_calibration(self, record):
+        """Store the record and add the tower's ChangeAtZ scripts to Cura's post-processing list (main thread)."""
+        stack = self._global_stack()
+        stack.setMetaDataEntry(CALIBRATION_META, json.dumps(record, default=_json_default))
+        if record.get("scripts"):
+            entries = [e for e in (stack.getMetaDataEntry(POST_PROCESSING_META) or "").split("\n") if e]
+            entries += [_script_entry(s["section"], s["settings"]) for s in record["scripts"]]
+            stack.setMetaDataEntry(POST_PROCESSING_META, "\n".join(entries))
+
+    def _verify_calibration(self, record):
+        """Run the post-processing scripts on a copy of the sliced G-code and check each band (main thread)."""
+        app = self._app()
+        scene = app.getController().getScene()
+        plate = app.getMultiBuildPlateModel().activeBuildPlate
+        gcode = (getattr(scene, "gcode_dict", None) or {}).get(plate)
+        if not gcode:
+            return {"ok": False, "problems": ["There is no sliced G-code to check."]}
+        data = list(gcode)
+        if ";POSTPROCESSED" not in data[0]:
+            plugin = PluginRegistry.getInstance().getPluginObject("PostProcessingPlugin")
+            for script in list(getattr(plugin, "_script_list", None) or []):
+                data = script.execute(data)
+        return _check_bands(_gcode_layers("".join(data)), record)
+
+    def _tool_prepare_calibration_print(self, args):
+        kind = args.get("kind")
+        if kind not in CALIBRATION_KINDS:
+            raise ToolCallError("kind must be one of %s" % ", ".join(CALIBRATION_KINDS))
+        parameter = args.get("parameter") or "distance"
+        if parameter not in ("distance", "speed"):
+            raise ToolCallError("parameter must be distance or speed")
+        band_height = float(args.get("band_height_mm", 8))
+        if not 3 <= band_height <= 20:
+            raise ToolCallError("band_height_mm must be between 3 and 20")
+        replace = bool(args.get("replace_objects", False))
+        timeout = float(args.get("timeout_s", 600))
+
+        plan = self._main.run(lambda: self._calibration_plan(kind, parameter, args.get("values"), band_height,
+                                                             replace))
+        folder = os.path.join(self._history_dir(), "calibration_models")
+        os.makedirs(folder, exist_ok=True)
+        objects = []
+        try:
+            for item in plan["files"]:
+                path = os.path.join(folder, item["file"])
+                _write_stl(path, item["boxes"])
+                loaded = self._tool_load_model({"path": path, "timeout_s": 60})
+                if not loaded["objects"]:
+                    raise ToolCallError("Cura did not load %s." % path)
+                obj = loaded["objects"][0]
+                objects.append({"id": obj["id"], "name": obj["name"]})
+                moved = self._tool_move_object({"id": obj["id"], "x": item["x"], "y": item["y"]})["object"]
+                if item.get("value") is not None:
+                    objects[-1]["value"] = item["value"]
+                    objects[-1]["position_mm"] = {k: moved.get("position", {}).get(k) for k in ("x", "y")}
+                if item.get("object_settings"):
+                    self._tool_set_object_settings({"id": obj["id"], "settings": item["object_settings"]})
+        except Exception:
+            ids = [o["id"] for o in objects]
+            self._main.run(lambda: self._delete_nodes(ids))
+            raise
+
+        record = {key: plan[key] for key in ("kind", "setting", "unit", "parameter", "values", "current", "bands",
+                                             "squares", "how_to_read", "scripts") if plan.get(key) is not None}
+        record["objects"] = objects
+        record["created"] = _now_iso()
+        self._main.run(lambda: self._install_calibration(record))
+
+        result = self._calibration_public(record)
+        result["post_processing_scripts_added"] = len(record.get("scripts") or [])
+        warnings = list(plan["warnings"])
+        if args.get("slice", True):
+            sliced = self._slice_and_wait(timeout)
+            result["estimate"] = sliced.get("estimate")
+            if record.get("scripts"):
+                check = self._main.run(lambda: self._verify_calibration(record), timeout=120)
+                result["gcode_check"] = check
+                if not check["ok"]:
+                    warnings.append("The G-code check failed, so the bands may not use the planned values: %s "
+                                    "Don't print it; call clear_calibration." % " ".join(check["problems"]))
+        else:
+            result["note"] = "Not sliced yet: call slice before sending it."
+        if record.get("scripts"):
+            result["scripts_note"] = (
+                "The ChangeAtZ scripts stay in Cura's post-processing list (Extensions > Post Processing) until the "
+                "print is sent with send_to_printer, which removes them, or clear_calibration is called. If it's "
+                "printed another way (SD card, Cura's own Print button), call clear_calibration afterwards.")
+        result["next"] = ("Show the user the slice (preview_layers or get_snapshot) and send it only with their OK. "
+                          "Afterwards, ask which %s came out best and record it with log_print(best_value=...)."
+                          % ("square" if kind in ("flow", "first_layer") else "band"))
+        if warnings:
+            result["warnings"] = warnings
+        return result
+
+    def _tool_clear_calibration(self, args):
+        remove_objects = bool(args.get("remove_objects", False))
+
+        def run():
+            stack = self._global_stack()
+            record = self._calibration_record(stack)
+            removed_scripts = self._remove_calibration(stack)
+            result = {"removed_scripts": removed_scripts}
+            if record is None:
+                result["note"] = "No calibration was set up on this printer."
+                return result
+            result["kind"] = record["kind"]
+            if remove_objects:
+                wanted = {(o.get("id"), o.get("name")) for o in record.get("objects") or []}
+                ids = [n._mcp_id for n in self._top_level_nodes() if (n._mcp_id, n.getName()) in wanted]
+                result["removed_objects"] = [{"id": n._mcp_id, "name": n.getName()} for n in self._delete_nodes(ids)]
+            return result
+        return self._main.run(run)
