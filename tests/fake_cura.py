@@ -983,6 +983,9 @@ class QUrl:
     def toLocalFile(self):  # noqa: N802
         return self._path
 
+    def toString(self):  # noqa: N802
+        return self._path
+
 
 def _png_bytes(width, height):
     raw = b"".join(b"\x00" + b"\x80\x80\x80" * width for _ in range(height))
@@ -1515,22 +1518,62 @@ class LocalFileOutputDevice(OutputDevice):
 
 
 class FakeReply:
-    """Just enough of QNetworkReply for a finished GET."""
+    """Just enough of QNetworkReply for a finished request."""
 
-    def __init__(self, status, body):
-        self._status, self._body = status, body
+    def __init__(self, status, body, error=None):
+        self._status, self._body, self._error = status, body, error
+        self.finished = Signal()
 
     def attribute(self, attribute):
         return self._status
 
     def error(self):
-        return 0
+        return 1 if self._error else 0
 
     def errorString(self):  # noqa: N802
-        return ""
+        return self._error or ""
 
     def readAll(self):  # noqa: N802
         return self._body
+
+
+class FakeRequest:
+    """QNetworkRequest as the plugin's _createEmptyRequest builds it: URL plus the plugin's own headers."""
+
+    def __init__(self, url, headers):
+        self._url, self.headers = url, headers
+
+    def setUrl(self, url):  # noqa: N802
+        self._url = url.toString()
+
+    def url(self):
+        return QUrl(self._url)
+
+
+class FakeNetworkManager:
+    """The device's QNetworkAccessManager: answers come from device.native() on the main thread, later."""
+
+    def __init__(self, device):
+        self._device = device
+
+    def _send(self, method, request):
+        device = self._device
+        assert threading.current_thread() is device._env.main_thread
+        assert request.headers.get(b"X-Api-Key") == device._api_key  # built by the plugin, so authenticated
+        assert request._url.startswith(device._base_url)
+        path = request._url[len(device._base_url):]
+        device.native_requests.append((method, path))
+        status, body = device.native(method, path)
+        reply = FakeReply(status, body, None if status else "Connection refused")
+        delay = getattr(device, "native_delay", 0.05)
+        threading.Timer(delay, lambda: device._env.app.callLater(reply.finished.emit)).start()
+        return reply
+
+    def get(self, request):
+        return self._send("GET", request)
+
+    def post(self, request, body):
+        return self._send("POST", request)
 
 
 class ExtruderOutputModel:
@@ -1590,6 +1633,23 @@ class OctoPrintOutputDevice(PrinterOutputDevice):
         self.job_override = None  # replaces the /api/job answer when set
         self.api_requests = []
         self.api_status = 200
+        self._base_url = "http://ender.home.arpa:80/"
+        self._api_url = self._base_url + "api/"
+        self._manager = None
+        self.native_requests = []  # requests outside api/ (Moonraker's own API)
+        self.native_status = 404  # real OctoPrint has no Moonraker endpoints
+
+    def _validateManager(self):  # noqa: N802
+        if self._manager is None:
+            self._manager = FakeNetworkManager(self)
+
+    def _createEmptyRequest(self, target, content_type="application/json"):  # noqa: N802
+        return FakeRequest(self._api_url + target, {b"X-Api-Key": self._api_key, b"User-Agent": b"Cura"})
+
+    def native(self, method, path):
+        if not self.native_status:
+            return 0, b""
+        return self.native_status, json.dumps({"error": "Not found"}).encode("utf-8")
 
     def get(self, target, on_finished):
         """NetworkedPrinterOutputDevice.get(): the plugin adds the API key; replies arrive on the main thread."""
@@ -1646,6 +1706,187 @@ class OctoPrintOutputDevice(PrinterOutputDevice):
             if self._upload_options.autoPrint:
                 printer.state = "printing"
                 printer.activePrintJob = PrintJobOutputModel(file_name)
+
+        threading.Timer(0.3, lambda: self._env.app.callLater(finished)).start()
+
+
+class KlipperAPI:
+    """Moonraker's own API for a fake Klipper printer (the K2 Pro): server/info, printer/objects/query and
+    printer/print/pause|resume|cancel. Subclasses keep the print state in _klipper_state/_set_klipper_state."""
+
+    def _init_klipper(self):
+        self.native_status = 200
+        self.klipper_state = None  # overrides the state worked out by _klipper_state
+        self.klippy = "ready"
+        self.ignore_control = False  # accept job commands without the state changing
+        self.control_error = None  # (status, message) Moonraker answers job commands with
+        self.layer_info = {"total_layer": 3, "current_layer": 2}
+
+    def native(self, method, path):
+        if not self.native_status:
+            return 0, b""
+        if method == "GET" and path == "server/info":
+            return 200, json.dumps({"result": {"klippy_connected": True, "klippy_state": self.klippy,
+                                               "api_version_string": "1.0.5"}}).encode("utf-8")
+        if method == "GET" and path.startswith("printer/objects/query?"):
+            state = self.klipper_state or self._klipper_state()
+            active = self.uploaded is not None and state != "standby"
+            size = len(self.uploaded) if active else 0
+            status = {
+                "print_stats": {"filename": self.uploaded_name if active else "", "state": state,
+                                "print_duration": 600.0 if active else 0.0,
+                                "total_duration": 660.0 if active else 0.0, "message": "",
+                                "info": dict(self.layer_info) if active else {"total_layer": None,
+                                                                              "current_layer": None}},
+                "virtual_sdcard": {"file_path": None, "progress": (self.filepos / size) if size else 0.0,
+                                   "is_active": state == "printing", "file_position": self.filepos if active else 0,
+                                   "file_size": size},
+                "webhooks": {"state": self.klippy, "state_message": "Printer is ready"},
+                "extruder": {"temperature": 220.4 if state == "printing" else 30.1,
+                             "target": 220.0 if state == "printing" else 0.0},
+                "heater_bed": {"temperature": 60.2 if state == "printing" else 28.0,
+                               "target": 60.0 if state == "printing" else 0.0},
+            }
+            return 200, json.dumps({"result": {"eventtime": 1.0, "status": status}}).encode("utf-8")
+        if method == "POST" and path.startswith("printer/print/"):
+            if self.control_error:
+                code, message = self.control_error
+                return code, json.dumps({"error": {"code": code, "message": message,
+                                                   "traceback": "Traceback ..."}}).encode("utf-8")
+            if not self.ignore_control:
+                command = path.rsplit("/", 1)[1]
+                self.klipper_state = None
+                self._set_klipper_state({"pause": "paused", "resume": "printing", "cancel": "cancelled"}[command])
+            return 200, json.dumps({"result": "ok"}).encode("utf-8")
+        return 404, json.dumps({"error": {"code": 404, "message": "Not Found"}}).encode("utf-8")
+
+
+class MoonrakerOctoPrintOutputDevice(KlipperAPI, OctoPrintOutputDevice):
+    """The OctoPrint plugin's device connected to Moonraker's OctoPrint emulation (a Klipper printer such as a K2).
+
+    Like the real one: /api/job is always empty and OctoPrint job commands do nothing, while Moonraker's own API
+    works. The OctoPrint plugin's printer model follows Moonraker's /api/printer, so it holds the print state.
+    """
+
+    def __init__(self, env):
+        super().__init__(env)
+        self._id, self._name = "octoprint_k2", "K2 Pro"
+        self.connectionText = "Connected to OctoPrint on 192.168.1.245"
+        self.address = "192.168.1.245"
+        self.octoPrintVersion = "1.5.0"
+        self.printerName = "Default"
+        self._base_url = "http://192.168.1.245:7125/"
+        self._api_url = self._base_url + "api/"
+        self._init_klipper()
+
+    def job_api(self):
+        state = {"printing": "Printing", "paused": "Paused"}.get(self.activePrinter.state, "Operational")
+        return {"job": {"file": {"name": None}, "estimatedPrintTime": None, "filament": {"length": None},
+                        "user": None},
+                "progress": {"completion": None, "filepos": None, "printTime": None, "printTimeLeft": None,
+                             "printTimeOrigin": None},
+                "state": state}
+
+    def requestWrite(self, nodes, file_name=None, limit_mimetypes=False, file_handler=None, **kwargs):  # noqa: N802
+        self.klipper_state = None
+        super().requestWrite(nodes, file_name, limit_mimetypes, file_handler, **kwargs)
+
+    def _klipper_state(self):
+        return {"printing": "printing", "paused": "paused"}.get(self.activePrinter.state, "standby")
+
+    def _set_klipper_state(self, state):
+        printer = self.activePrinter
+        if state == "cancelled":
+            printer.state, printer.activePrintJob, self.klipper_state = "idle", None, "cancelled"
+        else:
+            printer.state = state
+
+
+class MoonrakerOutputDevice(KlipperAPI, PrinterOutputDevice):
+    """The Klipper/Moonraker Connection plugin's device (emtrax): upload only, through Moonraker's own API.
+
+    Like the real one it keeps no connection (Cura shows it closed), never fills in temperatures or a job, sends
+    requests with _sendRequest (adding its own X-API-Key), and ends an upload with writeSuccess or writeError.
+    """
+
+    def __init__(self, env):
+        super().__init__("MoonrakerOutputDevice@Creality K2 Pro", "Creality K2 Pro")
+        self._env = env
+        self._url = "http://k2.home.arpa:7125/"
+        self._apiKey = "SECRET-API-KEY-1234"  # must never appear in any tool output
+        self._uploadDialog = False
+        self._uploadStartPrintJob = True
+        self._uploadPath = ""
+        self._stage = "ready"
+        self.connectionState = ConnectionState.Closed
+        self.connectionText = "Connected via Moonraker"
+        self.address = self._url
+        printer = PrinterOutputModel()
+        printer.name, printer.state = "Creality K2 Pro", "unknown"
+        printer.bedTemperature, printer.targetBedTemperature = -1.0, 0.0
+        printer.extruders[0].hotendTemperature = 0.0
+        printer.cameraUrl = QUrl("")
+        printer.cameraImageRotation, printer.cameraImageMirror = "0", False
+        self.printers = [printer]
+        self.writeStarted, self.writeSuccess, self.writeError = Signal(), Signal(), Signal()
+        self.uploaded = None
+        self.uploaded_name = None
+        self.upload_fails = False
+        self.filepos = 0
+        self.print_state = "standby"
+        self.native_requests = []
+        self.sent_headers = []
+        self._init_klipper()
+
+    @property
+    def activePrinter(self):  # noqa: N802
+        return self.printers[0]
+
+    def _klipper_state(self):
+        return self.print_state
+
+    def _set_klipper_state(self, state):
+        self.print_state = state
+
+    def _sendRequest(self, path, pathName=None, fileName=None, data=None, dataIsJSON=False,  # noqa: N802
+                     on_success=None, on_error=None):
+        assert threading.current_thread() is self._env.main_thread
+        assert data is None or dataIsJSON  # our requests are JSON; multipart is the plugin's upload
+        self.sent_headers.append({"X-API-Key": self._apiKey})
+        method = "POST" if data is not None else "GET"
+        self.native_requests.append((method, path))
+        status, body = self.native(method, path)
+        reply = FakeReply(status, body, None if status == 200 else ("Connection refused" if not status else "Error"))
+        if status == 200:
+            done = lambda: on_success(reply)  # noqa: E731
+        else:
+            done = lambda: on_error(reply, 1)  # noqa: E731
+        threading.Timer(0.05, lambda: self._env.app.callLater(done)).start()
+
+    def requestWrite(self, nodes, file_name=None, limit_mimetypes=False, file_handler=None, **kwargs):  # noqa: N802
+        assert threading.current_thread() is self._env.main_thread
+        if self._stage != "ready":
+            raise DeviceBusyError()
+        post = PluginRegistry.getInstance().getPluginObject("PostProcessingPlugin")
+        if post._script_list:
+            post.execute(self)
+        stream = io.StringIO()
+        PluginRegistry.getInstance().getPluginObject("GCodeWriter").write(stream, None, 1)
+        if self._uploadDialog:
+            return  # the plugin shows its upload dialog and waits for the user
+        self._stage = "writing"
+
+        def finished():
+            self._stage = "ready"
+            if self.upload_fails:
+                self.writeError.emit(self)
+                return
+            self.uploaded = stream.getvalue().encode("utf-8")
+            self.uploaded_name = "%s.gcode" % file_name
+            if self._uploadStartPrintJob:
+                self.klipper_state = None
+                self.print_state = "printing"
+            self.writeSuccess.emit(self)
 
         threading.Timer(0.3, lambda: self._env.app.callLater(finished)).start()
 

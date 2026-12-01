@@ -147,13 +147,13 @@ loaded." The Node alternative is `npx mcp-remote http://127.0.0.1:7789/mcp`.
 | `get_machine_settings`, `set_machine_settings` | Read or change Machine Settings: build volume, heated bed, G-code flavor, start/end G-code, nozzle, filament diameter |
 | `remove_printer` | Delete a printer and its profiles (needs `confirm: true`) |
 
-**Printing** (see [Printing through OctoPrint](#printing-through-octoprint))
+**Printing** (see [Printing through OctoPrint](#printing-through-octoprint) and [Klipper printers (Moonraker)](#klipper-printers-moonraker))
 
 | Tool | What it does |
 | --- | --- |
-| `get_printer_status` | Connected printers (e.g. OctoPrint): connection, temperatures, current job and progress, auto-print setting |
+| `get_printer_status` | Connected printers (e.g. OctoPrint or Moonraker): connection, temperatures, current job and progress, auto-print setting |
 | `send_to_printer` | **Sends the job to the printer, which normally starts printing right away** (needs `confirm: true`) |
-| `pause_print`, `resume_print` | Pause or resume the running job, like Cura's Monitor tab |
+| `pause_print`, `resume_print` | Pause or resume the running job, like Cura's Monitor tab (on Moonraker, checked afterwards) |
 | `cancel_print` | Abort the running job (needs `confirm: true`) |
 
 **Watch and learn** (see [Watching prints and the print history](#watching-prints-and-the-print-history))
@@ -219,6 +219,39 @@ the same way.
   dialog, the job waits for you to confirm it in Cura.
 - If OctoPrint is busy or the printer is offline, the tool reports the plugin's error; Cura's own message
   offers to queue the job instead.
+
+## Klipper printers (Moonraker)
+
+Klipper printers such as the Creality K2 series run Moonraker. Cura can reach them two ways, and the
+MCP server works with both:
+
+- **The Klipper/Moonraker Connection plugin** (by emtrax, in Cura's Marketplace; set it up under
+  Preferences → Printers → Connect Moonraker). It talks to Moonraker's own API but only
+  uploads: it keeps no connection (Cura shows it as closed) and never fills in temperatures or the job.
+- **The OctoPrint Connection plugin against Moonraker's OctoPrint emulation** (`octoprint_compat`):
+  Connect OctoPrint with the printer's address and port 7125. The emulation's job endpoint is always
+  empty and it ignores OctoPrint's pause, resume and cancel commands. The MCP server recognises it by
+  asking the server's own `server/info` once per connection.
+
+Either way the MCP server fills the gaps from Moonraker's own API, over the plugin's connection so the
+plugin still adds its key (the MCP server never reads it):
+
+- `get_printer_status` and `get_print_progress` read Klipper's state (`"klipper": "ready"`),
+  temperatures, `print_stats` and `virtual_sdcard`: file, exact size and byte position, so the layer
+  readout and history matching work as with OctoPrint, plus the layer the printer itself reports.
+  Klipper has no slicer estimate, so the time left is estimated from the file position.
+- `pause_print`, `resume_print` and `cancel_print` call `printer/print/pause`, `resume` and `cancel`,
+  then wait up to 15 s for Klipper to report the new state. The result says whether it was `confirmed`.
+  If the server can't be reached to tell what it is, nothing is sent.
+- `send_to_printer` with the Moonraker plugin first checks that Klipper is ready, then uses the plugin's
+  upload. The plugin's own options decide what happens: with its upload dialog on, the job waits for you
+  in Cura; with "start print job" on, it starts printing (`get_printer_status` shows both under
+  `moonraker`).
+- Cameras: with the Moonraker plugin, `get_webcam_snapshot` uses its Camera URL setting (an MJPEG
+  stream or snapshot URL). Moonraker's OctoPrint emulation always reports `/webcam/?action=stream`,
+  which only works if the printer serves a stream there (the K2 Pro doesn't).
+- Cura only creates the connection for the active printer, so make the Klipper printer active in Cura
+  to watch or control it.
 
 ## Watching prints and the print history
 

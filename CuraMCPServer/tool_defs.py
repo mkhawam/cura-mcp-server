@@ -687,7 +687,8 @@ TOOLS = [
         "title": "Get printer status",
         "description": (
             "Live status of the printers Cura is connected to (OctoPrint via the OctoPrint Connection plugin, "
-            "USB, or network printers): connection state, printer state, hotend and bed temperatures "
+            "Klipper via the Moonraker plugin or Moonraker's OctoPrint emulation, USB, or network printers): "
+            "connection state, printer state, hotend and bed temperatures "
             "(actual/target), and the current print job with progress and time. Returns an empty list with a "
             "hint when no printer connection is set up."
         ),
@@ -698,9 +699,10 @@ TOOLS = [
         "name": "send_to_printer",
         "title": "Send to printer",
         "description": (
-            "STARTS A PHYSICAL PRINT. Sends the sliced job to a connected printer, e.g. through OctoPrint, exactly "
-            "like Cura's 'Print with OctoPrint' button. If get_printer_status shows starts_print_after_upload "
-            "(the OctoPrint plugin's default), the printer starts printing as soon as the upload finishes; with "
+            "STARTS A PHYSICAL PRINT. Sends the sliced job to a connected printer, e.g. through OctoPrint or the "
+            "Moonraker plugin, exactly like Cura's print button. If get_printer_status shows "
+            "starts_print_after_upload (the OctoPrint plugin's default; an option of the Moonraker plugin), the "
+            "printer starts printing as soon as the upload finishes; with "
             "connects_printer_automatically it even connects an offline printer first. Only call this after the "
             "user has explicitly agreed to start this print (and the bed is clear), and pass confirm=true. "
             "Requires a completed slice. Check get_printer_status first; stop a print with cancel_print."
@@ -941,7 +943,8 @@ TOOLS = [
     {
         "name": "pause_print",
         "title": "Pause print",
-        "description": "Pause the running print job (same as Pause in Cura's Monitor tab).",
+        "description": ("Pause the running print job (same as Pause in Cura's Monitor tab; on Moonraker printers through "
+                        "Moonraker's own API). Checks that the printer reports paused afterwards."),
         "inputSchema": {
             "type": "object",
             "properties": {"device": {"type": "string", "description": "Output device id; default: the one printing."}},
@@ -952,7 +955,8 @@ TOOLS = [
     {
         "name": "resume_print",
         "title": "Resume print",
-        "description": "Resume a paused print job (same as Resume in Cura's Monitor tab).",
+        "description": ("Resume a paused print job (same as Resume in Cura's Monitor tab; on Moonraker printers through "
+                        "Moonraker's own API). Checks that the printer reports printing afterwards."),
         "inputSchema": {
             "type": "object",
             "properties": {"device": {"type": "string"}},
@@ -964,8 +968,9 @@ TOOLS = [
         "name": "cancel_print",
         "title": "Cancel print",
         "description": (
-            "Abort the running print job (same as Abort in Cura's Monitor tab). This can't be undone; pass "
-            "confirm=true once the user has asked for it."
+            "Abort the running print job (same as Abort in Cura's Monitor tab; on Moonraker printers through "
+            "Moonraker's own API, and checked afterwards). This can't be undone; pass confirm=true once the user "
+            "has asked for it."
         ),
         "inputSchema": {
             "type": "object",
@@ -983,9 +988,11 @@ TOOLS = [
         "title": "Get print progress",
         "description": (
             "Where the running print is: the layer being printed (1-based, like preview_layers), its height and "
-            "the feature (e.g. WALL-OUTER, FILL, SUPPORT), plus temperatures, OctoPrint's completion and time "
-            "left. The layer is known when the printing file was sliced in this Cura (sent with send_to_printer "
-            "or Cura's print button). Also says which print-history entry the job belongs to."
+            "the feature (e.g. WALL-OUTER, FILL, SUPPORT), plus temperatures, completion and time left. Works "
+            "with OctoPrint and with Klipper printers that Cura reaches through Moonraker's OctoPrint emulation "
+            "(read from Moonraker's own API). The layer is known when the printing file was sliced in this Cura "
+            "(sent with send_to_printer or Cura's print button). Also says which print-history entry the job "
+            "belongs to."
         ),
         "inputSchema": {
             "type": "object",

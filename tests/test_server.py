@@ -12,6 +12,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PLUGIN_DIR = os.path.join(ROOT, "CuraMCPServer")
@@ -22,7 +23,7 @@ import fake_cura  # noqa: E402
 
 ENV = fake_cura.install()  # fake modules must exist before cura_tools is imported
 
-from CuraMCPServer import tool_defs  # noqa: E402
+from CuraMCPServer import cura_tools, tool_defs  # noqa: E402
 from CuraMCPServer.cura_tools import CuraTools  # noqa: E402
 from CuraMCPServer.http_transport import MCPServerRunner  # noqa: E402
 from CuraMCPServer.main_thread import MainThreadDispatcher  # noqa: E402
@@ -985,6 +986,170 @@ class MonitoringTests(ServerTestCase):
         logged = self.ok("log_print", outcome="failed", defects=["spaghetti"], attach_webcam_snapshot=True)
         self.assertIn("No webcam photo", logged["warnings"][0])
         self.assertNotIn("photos", logged["recorded"])
+
+
+class MoonrakerTests(ServerTestCase):
+    """A Klipper printer reached through Moonraker's OctoPrint emulation (e.g. a Creality K2 Pro)."""
+
+    def setUp(self):
+        super().setUp()
+        devices = self.env.app.output_devices.devices
+        index = next(i for i, d in enumerate(devices) if d.getId() == "octoprint_ender")
+        self.device = devices[index] = fake_cura.MoonrakerOctoPrintOutputDevice(self.env)
+
+    def send(self):
+        self.ok("load_model", path=self.model_file())
+        self.ok("slice")
+        return self.ok("send_to_printer", confirm=True)
+
+    def test_detected_and_progress_read_from_moonraker(self):
+        idle = self.ok("get_print_progress")
+        self.assertEqual(idle["moonraker"], {"state": "standby", "file": None})
+        self.assertNotIn("layer", idle)
+        status = self.ok("get_printer_status")["devices"][0]
+        self.assertEqual(status["octoprint"]["server"], "moonraker")
+        self.assertEqual(self.device.native_requests.count(("GET", "server/info")), 1)  # asked once
+
+        sent = self.send()
+        self.device.filepos = self.device.uploaded.index(b"G1 X30", self.device.uploaded.index(b"G1 X30") + 1) + 2
+        result, text = self.call("get_print_progress")
+        self.assertFalse(result["isError"], text)
+        self.assertNotIn("SECRET-API-KEY", text)
+        progress = json.loads(text)
+        self.assertNotIn("octoprint", progress)
+        self.assertNotIn("job", progress)  # Cura's Monitor model only has Moonraker's empty /api/job
+        moon = progress["moonraker"]
+        self.assertEqual((moon["state"], moon["file"], moon["file_size_bytes"]),
+                         ("printing", self.device.uploaded_name, len(self.device.uploaded)))
+        self.assertEqual(moon["print_time"], "10m 0s")
+        self.assertIn("from the position in the file", moon["time_left_estimate"])
+        self.assertEqual(moon["printer_layer"], {"current": 2, "total": 3})
+        layer = progress["layer"]
+        self.assertEqual((layer["layer"], layer["layer_count"], layer["feature"]), (2, 3, "FILL"))
+        self.assertNotIn("approximate", layer)
+        self.assertEqual(progress["history_id"], sent["history_id"])
+        self.assertFalse(any(path.startswith("job") for path in self.device.api_requests))
+
+        self.device.klipper_state = "complete"
+        done = self.ok("get_print_progress")
+        self.assertIn("has finished", done["next_step"])
+
+    def test_pause_resume_cancel_use_moonraker(self):
+        self.assertIn("Can't pause: the printer is standby", self.err("pause_print"))
+        self.send()
+        job = self.device.activePrinter.activePrintJob
+        paused = self.ok("pause_print")
+        self.assertEqual((paused["state_before"], paused["state_now"], paused["confirmed"]),
+                         ("printing", "paused", True))
+        self.assertIn(("POST", "printer/print/pause"), self.device.native_requests)
+        self.assertIn("Can't pause: the printer is paused", self.err("pause_print"))
+        self.assertEqual(self.ok("resume_print")["state_now"], "printing")
+        self.assertIn("confirm=true", self.err("cancel_print", confirm=False))
+        cancelled = self.ok("cancel_print", confirm=True, device="octoprint_k2")
+        self.assertEqual((cancelled["state_now"], cancelled["confirmed"]), ("cancelled", True))
+        self.assertEqual(job.state_requests, [])  # OctoPrint's job commands, which Moonraker ignores, weren't used
+        self.assertIn("been cancelled", self.ok("get_print_progress")["next_step"])
+
+    def test_unconfirmed_and_refused_commands(self):
+        self.send()
+        self.device.ignore_control = True
+        with mock.patch.object(cura_tools, "MOONRAKER_CONFIRM_S", 1.2):
+            paused = self.ok("pause_print")
+        self.assertFalse(paused["confirmed"])
+        self.assertIn("still reports 'printing'", paused["warning"])
+        self.device.control_error = (400, "Print is not paused, cannot resume")
+        self.device.klipper_state = "paused"
+        text = self.err("resume_print")
+        self.assertIn("Moonraker refused to resume the print", text)
+        self.assertIn("Print is not paused", text)
+        self.assertNotIn("Traceback", text)
+
+    def test_unreachable_server_is_not_guessed(self):
+        self.send()
+        self.device.native_status = 0
+        self.assertIn("Couldn't reach octoprint_k2", self.err("pause_print"))
+        self.assertEqual(self.device.activePrinter.activePrintJob.state_requests, [])
+        self.assertIn("Couldn't tell whether octoprint_k2", self.ok("get_print_progress")["note"])
+
+
+class MoonrakerPluginTests(ServerTestCase):
+    """A Klipper printer reached through the Klipper/Moonraker Connection plugin (upload only, no polling)."""
+
+    def setUp(self):
+        super().setUp()
+        devices = self.env.app.output_devices.devices
+        index = next(i for i, d in enumerate(devices) if d.getId() == "octoprint_ender")
+        self.device = devices[index] = fake_cura.MoonrakerOutputDevice(self.env)
+
+    def sliced(self):
+        self.ok("load_model", path=self.model_file())
+        self.ok("slice")
+
+    def test_status_send_progress_and_control(self):
+        result, text = self.call("get_printer_status")
+        self.assertFalse(result["isError"], text)
+        self.assertNotIn("SECRET-API-KEY", text)
+        device = json.loads(text)["devices"][0]
+        self.assertEqual((device["type"], device["moonraker"]["klipper"]), ("moonraker", "ready"))
+        self.assertIn("not kept", device["connection"])
+        self.assertTrue(device["moonraker"]["starts_print_after_upload"])
+        printer = device["printers"][0]
+        self.assertEqual((printer["state"], printer["bed_c"]["actual"]), ("standby", 28.0))
+        self.assertNotIn(("GET", "server/info"), self.device.native_requests)  # the plugin is always Moonraker
+
+        self.sliced()
+        sent = self.ok("send_to_printer", confirm=True)
+        self.assertEqual((sent["status"], sent["will_start_printing"]), ("print_started", True))
+        self.assertIn("WILL START PRINTING", sent["warning"])
+        self.assertIn(("GET", "server/info"), self.device.native_requests)  # Klipper checked before the upload
+        self.assertEqual(self.device.writeSuccess._slots, [])  # our listeners are removed again
+
+        uploaded = self.device.uploaded
+        self.device.filepos = uploaded.index(b"G1 X30", uploaded.index(b"G1 X30") + 1) + 2
+        progress = self.ok("get_print_progress")
+        self.assertEqual((progress["printer_state"], progress["klipper"]), ("printing", "ready"))
+        self.assertEqual(progress["hotends_c"], [{"extruder": 0, "actual": 220.4, "target": 220.0}])
+        self.assertEqual((progress["layer"]["layer"], progress["layer"]["feature"]), (2, "FILL"))
+        self.assertEqual(progress["history_id"], sent["history_id"])
+
+        self.assertEqual(self.ok("pause_print")["state_now"], "paused")
+        self.assertEqual(self.ok("resume_print")["state_now"], "printing")
+        self.assertEqual(self.ok("cancel_print", confirm=True)["state_now"], "cancelled")
+        self.assertIn(("POST", "printer/print/cancel"), self.device.native_requests)
+
+    def test_send_options_and_refusals(self):
+        self.sliced()
+        self.device.klippy = "shutdown"
+        self.assertIn("Klipper is shutdown", self.err("send_to_printer", confirm=True))
+        self.assertIsNone(self.device.uploaded)
+
+        self.device.klippy = "ready"
+        self.device.upload_fails = True
+        self.assertIn("couldn't upload", self.err("send_to_printer", confirm=True))
+        self.assertEqual(self.device.writeError._slots, [])
+
+        self.device.upload_fails = False
+        self.device._uploadStartPrintJob = False
+        sent = self.ok("send_to_printer", confirm=True)
+        self.assertEqual((sent["status"], sent["will_start_printing"]), ("uploaded", False))
+        self.assertEqual(self.device.print_state, "standby")
+
+        self.device._uploadDialog = True
+        waiting = self.ok("send_to_printer", confirm=True)
+        self.assertEqual(waiting["status"], "waiting_for_confirmation")
+        self.assertNotIn("warning", waiting)
+
+        self.device.native_status = 0
+        self.assertIn("Couldn't reach the printer", self.err("send_to_printer", confirm=True))
+
+    def test_camera_from_plugin_setting(self):
+        self.assertIn("Camera URL setting", self.err("get_webcam_snapshot"))
+        camera = CameraServer()
+        self.addCleanup(camera.stop)
+        self.device.activePrinter.cameraUrl = fake_cura.QUrl(camera.base + "/webcam/?action=stream")
+        result, text = self.call("get_webcam_snapshot", include_status=False)
+        self.assertFalse(result["isError"], text)
+        self.assertEqual(json.loads(text)["device"], "MoonrakerOutputDevice@Creality K2 Pro")
 
 
 class MachineTests(ServerTestCase):
