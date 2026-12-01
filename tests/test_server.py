@@ -361,6 +361,16 @@ class ToolTests(ServerTestCase):
                          "other_printer_1")
         self.assertIn("No printer", self.err("set_active_printer", printer="nope"))
 
+    def test_slow_printer_switch_is_not_a_timeout(self):
+        # A real switch can take over 30 s (the default main-thread wait); it must still report success.
+        main = self.runner._dispatcher._call_tool.__self__._main
+        main._default_timeout = 0.2
+        manager = self.env.app.getMachineManager()
+        switch = manager.setActiveMachine
+        manager.setActiveMachine = lambda stack_id: (time.sleep(0.5), switch(stack_id))
+        self.assertEqual(self.ok("set_active_printer", printer="Other Printer")["active_printer"]["id"],
+                         "other_printer_1")
+
     def test_slice_estimate_export(self):
         self.assertIn("empty", self.err("slice"))
         self.assertIn("Call slice first", self.err("get_print_estimate"))

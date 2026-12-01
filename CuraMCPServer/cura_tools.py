@@ -1393,7 +1393,8 @@ class CuraTools:
             stack = self._global_stack()
             return {"active_printer": {"id": stack.getId(), "name": stack.getName(),
                                        "definition": stack.definition.getName()}}
-        return self._main.run(run)
+        # Switching rebuilds the material, nozzle and quality models and can take over 30 s in a real Cura.
+        return self._main.run(run, timeout=120)
 
     # ============================================================== changes
     def _tool_load_model(self, args):

@@ -81,7 +81,8 @@ class HttpForwarder:
         elif isinstance(tool_timeout, (int, float)) and not isinstance(tool_timeout, bool):
             timeout = float(tool_timeout) + 60.0
         else:
-            timeout = {"slice": 660.0, "load_model": 180.0, "add_printer": 180.0}.get(name, 120.0)
+            timeout = {"slice": 660.0, "load_model": 180.0, "add_printer": 180.0,
+                       "set_active_printer": 180.0, "remove_printer": 180.0}.get(name, 120.0)
         request = urllib.request.Request(self.url, data=json.dumps(body).encode("utf-8"), headers=headers,
                                          method="POST")
         try:
