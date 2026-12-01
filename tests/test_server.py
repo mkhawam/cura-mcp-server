@@ -698,6 +698,28 @@ class PrinterTests(ServerTestCase):
         self.assertIn("OctoPrint is busy", text)
         self.assertIn("queue", text)
 
+    def test_error_during_upload_is_not_a_failure(self):
+        # The plugin's status polling can show an error while the upload runs; the upload still finishes and
+        # prints. Reporting a failure then could make a client send again and start a second print.
+        self.sliced()
+        device = self.octoprint()
+        device.polling_error = "OctoPrint responded with an unknown error"
+        sent = self.ok("send_to_printer", confirm=True)
+        self.assertEqual(sent["status"], "print_started")
+        self.assertIn("unknown error", sent["warnings"][0])
+        self.assertIn("carried on", sent["warnings"][0])
+        self.assertEqual(device.printers[0].state, "printing")
+
+    def test_failed_upload_is_reported(self):
+        self.sliced()
+        device = self.octoprint()
+        device.polling_error = "OctoPrint responded with an unknown error"
+        device.upload_error = "Can't store the print job with the same name as the one that is currently printing."
+        text = self.err("send_to_printer", confirm=True)
+        self.assertIn("Can't store the print job", text)
+        self.assertIn("Check get_printer_status before sending again", text)
+        self.assertEqual(device.printers[0].state, "idle")
+
     def test_send_waits_for_upload_dialog(self):
         self.sliced()
         self.octoprint().confirmUploadOptions = True

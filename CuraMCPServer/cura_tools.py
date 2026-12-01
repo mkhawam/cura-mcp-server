@@ -2497,42 +2497,52 @@ class CuraTools:
                 result["note"] = "The file is on the printer but not printing (the plugin is set to upload only)."
         elif octoprint:
             # Follow the plugin's own state: it shows a progress message while uploading and clears it when
-            # OctoPrint has stored the file; problems arrive as a new error message.
+            # OctoPrint has stored the file. A failed upload hides that message and shows its error in the same
+            # callback, so an error that appears while the message is still up comes from the plugin's status
+            # polling (e.g. a brief /api/job error): the upload carries on, and reporting a failure then could make
+            # a client send the job again and start a second print.
             def poll():
                 device = device_now()
                 if device is None:
-                    return "gone", None
+                    return "gone", None, None
                 error = getattr(device, "_error_message", None)
-                if error is not None and error is not old_error:
+                uploading = getattr(device, "_progress_message", None) is not None
+                if error is not None and error is not old_error and error not in transient:
                     try:
-                        return "error", error.getText()
+                        text = error.getText()
                     except Exception:
-                        return "error", "OctoPrint reported an error (see the Cura window)."
+                        text = "OctoPrint reported an error (see the Cura window)."
+                    if uploading:
+                        transient.append(error)
+                        return "uploading", None, text
+                    return "error", text, None
                 if getattr(device, "_waiting_for_printer", False):
-                    return "waiting_for_printer", None
+                    return "waiting_for_printer", None, None
                 if getattr(device, "_waiting_for_analysis", False):
-                    return "waiting_for_analysis", None
-                return ("uploading" if getattr(device, "_progress_message", None) is not None else "idle"), None
+                    return "waiting_for_analysis", None, None
+                return ("uploading" if uploading else "idle"), None, None
 
+            transient = []
             deadline = time.monotonic() + timeout
             seen_upload = False
             status = "requested"
             while time.monotonic() < deadline:
-                state, detail = self._main.run(poll)
+                state, detail, passing = self._main.run(poll)
+                if passing:
+                    result.setdefault("warnings", []).append(
+                        "OctoPrint reported %r during the upload; the upload carried on." % passing)
                 if state == "error":
-                    raise ToolCallError("OctoPrint: %s%s" % (
-                        detail, " Cura offers to queue the job instead; see the Cura window."
-                        if "busy" in (detail or "").lower() or "offline" in (detail or "").lower() else ""))
+                    raise ToolCallError("OctoPrint: %s%s Check get_printer_status before sending again: the job may "
+                                        "still have reached OctoPrint." % (
+                                            detail, " Cura offers to queue the job instead; see the Cura window."
+                                            if "busy" in (detail or "").lower() or "offline" in (detail or "").lower()
+                                            else ""))
                 if state in ("waiting_for_printer", "waiting_for_analysis", "gone"):
                     status = state
                     break
                 if state == "uploading":
                     seen_upload = True
                 elif seen_upload:
-                    time.sleep(0.5)  # an error message follows the progress message immediately if any
-                    state, detail = self._main.run(poll)
-                    if state == "error":
-                        raise ToolCallError("OctoPrint: %s" % detail)
                     status = "print_started" if auto_print else "uploaded"
                     break
                 time.sleep(0.5)

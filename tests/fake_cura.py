@@ -1638,6 +1638,8 @@ class OctoPrintOutputDevice(PrinterOutputDevice):
         self._manager = None
         self.native_requests = []  # requests outside api/ (Moonraker's own API)
         self.native_status = 404  # real OctoPrint has no Moonraker endpoints
+        self.polling_error = None  # error message the plugin's status polling shows during an upload
+        self.upload_error = None  # error message a failed upload shows
 
     def _validateManager(self):  # noqa: N802
         if self._manager is None:
@@ -1701,13 +1703,25 @@ class OctoPrintOutputDevice(PrinterOutputDevice):
             return
         self._progress_message = object()  # "Sending data to OctoPrint..."
 
+        def polling_error():
+            # _onRequestFinished -> _showErrorMessage while the upload's progress message is still up
+            if self._progress_message is not None:
+                self._error_message = FakeMessage(self.polling_error)
+
+        if self.polling_error:
+            threading.Timer(0.1, lambda: self._env.app.callLater(polling_error)).start()
+
         def finished():
+            # Like _onUploadFinished: hide the progress message, then show the upload's error if it failed.
             self._progress_message = None
+            if self.upload_error:
+                self._error_message = FakeMessage(self.upload_error)
+                return
             if self._upload_options.autoPrint:
                 printer.state = "printing"
                 printer.activePrintJob = PrintJobOutputModel(file_name)
 
-        threading.Timer(0.3, lambda: self._env.app.callLater(finished)).start()
+        threading.Timer(0.6 if self.polling_error else 0.3, lambda: self._env.app.callLater(finished)).start()
 
 
 class KlipperAPI:
