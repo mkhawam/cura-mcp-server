@@ -58,6 +58,12 @@ from cura.Settings.SettingOverrideDecorator import SettingOverrideDecorator
 from cura.Snapshot import Snapshot
 
 from .mcp_protocol import ToolCallError
+from .printers import connection_for
+from .printers import moonraker as moonraker_printers
+from .printers import octoprint as octoprint_printers
+from .printers.common import ApiError as _ApiError
+from .printers.common import format_duration as _format_duration
+from .printers.common import r as _r
 from .tool_defs import PRINT_DEFECTS, PRINT_OUTCOMES, SERVER_NAME, SERVER_VERSION, TOOLS
 
 STATE_NAMES = {1: "not_started", 2: "processing", 3: "done", 4: "error", 5: "disabled"}
@@ -106,18 +112,6 @@ CONTENT_LENGTH_RE = re.compile(rb"content-length:\s*(\d+)", re.I)
 CAMERA_MAX_BYTES = 8 * 1024 * 1024
 LAYER_INDEX_CACHE = 3  # G-code files kept indexed (one per print sent recently)
 SIZE_TOLERANCE = 0.03  # OctoPrint's copy of a job may differ a little in size (plugins that edit files on upload)
-# Klipper objects read for a Moonraker print: file, byte position and size, times, the printer's own layer count,
-# whether Klipper is ready, and temperatures (the Moonraker plugin never fills them in Cura).
-MOONRAKER_JOB_QUERY = ("printer/objects/query?print_stats&virtual_sdcard&webhooks=state,state_message"
-                       "&extruder=temperature,target&heater_bed=temperature,target")
-MOONRAKER_CONFIRM_S = 15.0  # how long pause/resume/cancel wait for Klipper to report the new state
-# Moonraker job control: (endpoint, Klipper states it is allowed in, states that show it worked).
-MOONRAKER_CONTROL = {
-    "pause": ("printer/print/pause", ("printing",), ("paused",)),
-    "resume": ("printer/print/resume", ("paused",), ("printing",)),
-    "cancel": ("printer/print/cancel", ("printing", "paused"), ("cancelled", "standby", "complete", "error")),
-}
-
 # Effective values recorded with each print, so later prints can be compared on what mattered.
 KEY_SETTINGS = [
     "layer_height", "layer_height_0", "line_width", "wall_line_count", "top_layers", "bottom_layers",
@@ -177,14 +171,6 @@ class _RecenterOperation(Operation):
 
 class _SliceInterrupted(ToolCallError):
     """The backend reported Error with no reason, e.g. a slice Cura cancelled itself; worth retrying."""
-
-
-class _ApiError(ToolCallError):
-    """The printer's API answered with an HTTP error (status 0: no HTTP answer at all)."""
-
-    def __init__(self, status, message):
-        ToolCallError.__init__(self, message)
-        self.status = status
 
 
 class _Raw:
@@ -304,10 +290,6 @@ def _now_iso():
     return time.strftime("%Y-%m-%dT%H:%M:%S%z")
 
 
-def _r(value, digits=2):
-    return round(float(value), digits) + 0.0  # + 0.0 turns -0.0 into 0.0
-
-
 def _num(value):
     """Format a limit for messages: 0.32000000000000006 -> "0.32", 100.0 -> "100"."""
     return "%.6g" % float(value)
@@ -331,20 +313,7 @@ def _json_default(value):
     return str(value)
 
 
-def _format_duration(seconds):
-    seconds = int(seconds)
-    days, rest = divmod(seconds, 86400)
-    hours, rest = divmod(rest, 3600)
-    minutes, secs = divmod(rest, 60)
-    parts = []
-    if days:
-        parts.append("%dd" % days)
-    if hours or days:
-        parts.append("%dh" % hours)
-    parts.append("%dm" % minutes)
-    if not days and not hours:
-        parts.append("%ds" % secs)
-    return " ".join(parts)
+
 
 
 def _norm_path(path):
@@ -2056,26 +2025,28 @@ class CuraTools:
         return self._main.run(run)
 
     # ==================================================== printer devices
-    # Everything goes through Cura's output devices, so the printer plugin (e.g. OctoPrint Connection)
-    # handles connections and authentication. Credentials such as the OctoPrint API key are never read.
+    # Everything goes through Cura's output devices, so the printer plugin (e.g. OctoPrint Connection) handles
+    # connections and authentication; credentials such as API keys are never read. What depends on the plugin is
+    # in the printers package: connection_for(device) says how to talk to it (see printers/common.py).
 
     def _printer_devices(self):
         manager = self._app().getOutputDeviceManager()
         return [d for d in manager.getOutputDevices() if isinstance(d, PrinterOutputDevice)]
 
-    @staticmethod
-    def _is_octoprint(device):
-        return "octoprint" in type(device).__name__.lower()
+    def _device(self, device_id):
+        """The printer device with this id (main thread)."""
+        device = next((d for d in self._printer_devices() if d.getId() == device_id), None)
+        if device is None:
+            raise ToolCallError("%s is gone from Cura." % device_id)
+        return device
 
     @staticmethod
-    def _is_moonraker_plugin(device):
-        """A device of the Klipper/Moonraker Connection plugin, which talks to Moonraker's own API. It only uploads:
-        it keeps no connection (Cura shows it as closed) and never fills in temperatures or the job."""
-        return type(device).__name__ == "MoonrakerOutputDevice"
+    def _connection(device):
+        return connection_for(device)
 
     def _is_job_device(self, device):
-        """A connection whose job we can read and control: OctoPrint (or Moonraker behind it) or the Moonraker plugin."""
-        return self._is_octoprint(device) or self._is_moonraker_plugin(device)
+        """A connection whose job we can read and control (OctoPrint, Moonraker)."""
+        return self._connection(device).job_control
 
     @staticmethod
     def _connection_state(device):
@@ -2107,11 +2078,11 @@ class CuraTools:
         return info
 
     def _describe_device(self, device):
+        connection = self._connection(device)
         info = {
             "id": device.getId(),
             "name": device.getName(),
-            "type": "octoprint" if self._is_octoprint(device) else
-                    "moonraker" if self._is_moonraker_plugin(device) else type(device).__name__,
+            "type": connection.kind or type(device).__name__,
             "connection": self._connection_state(device),
         }
         text = getattr(device, "connectionText", None)
@@ -2120,44 +2091,9 @@ class CuraTools:
         address = getattr(device, "address", None)
         if address:
             info["address"] = address
-        if self._is_octoprint(device):
-            octo = {}
-            for key, attr in (("version", "octoPrintVersion"), ("printer_profile", "printerName")):
-                value = getattr(device, attr, None)
-                if value:
-                    octo[key] = value
-            # Read the plugin's per-printer options where it reads them when a job is sent. The device's
-            # _upload_options only hold them after a send, so reading those first reported a stale default.
-            octo["starts_print_after_upload"] = self._octoprint_auto_print()
-            octo["connects_printer_automatically"] = self._octoprint_flag("octoprint_auto_connect", False)
-            confirm = getattr(device, "confirmUploadOptions", None)
-            if confirm is not None:
-                octo["asks_for_upload_options"] = bool(confirm)
-            if self._moonraker_known.get((device.getId(), getattr(device, "_base_url", None))):
-                octo["server"] = "moonraker"  # Klipper; progress and job control use Moonraker's own API
-            info["octoprint"] = octo
-        if self._is_moonraker_plugin(device):
-            # The plugin's upload options (never its key). It keeps no connection, so Cura's state means nothing.
-            info["connection"] = "not kept (the Moonraker plugin connects only to upload)"
-            moon = {"starts_print_after_upload": bool(getattr(device, "_uploadStartPrintJob", False)),
-                    "asks_for_upload_options": bool(getattr(device, "_uploadDialog", True))}
-            if getattr(device, "_uploadPath", ""):
-                moon["upload_folder"] = device._uploadPath
-            info["moonraker"] = moon
+        connection.describe(self, device, info)
         info["printers"] = [self._describe_printer_model(p) for p in (device.printers or [])]
         return info
-
-    def _octoprint_flag(self, key, default):
-        """A boolean option the OctoPrint plugin stores in the printer's metadata (never credentials)."""
-        stack = self._global_stack(required=False)
-        value = stack.getMetaDataEntry(key, default) if stack is not None else default
-        if isinstance(value, str):
-            return value.strip().lower() in ("true", "1", "yes", "on")
-        return bool(value)
-
-    def _octoprint_auto_print(self):
-        # UploadOptions.configure: parseBool(getMetaDataEntry("octoprint_auto_print", True))
-        return self._octoprint_flag("octoprint_auto_print", True)
 
     def _active_job(self, wanted):
         """(device, printer, job) for the print job pause/resume/cancel act on."""
@@ -2177,7 +2113,7 @@ class CuraTools:
         wanted = args.get("device")
         moonraker = self._moonraker_target(wanted, verb)
         if moonraker:
-            return self._moonraker_control(moonraker, verb)
+            return moonraker_printers.control(self, moonraker, verb)
 
         def run():
             device, printer, job = self._active_job(wanted)
@@ -2191,7 +2127,7 @@ class CuraTools:
         return {"action": verb, "printer": self._main.run(lambda: self._describe_device(device))}
 
     def _moonraker_target(self, wanted, verb):
-        """The id of the Moonraker connection pause/resume/cancel should act on, or None for the OctoPrint path.
+        """The id of the Moonraker connection pause/resume/cancel should act on, or None for Cura's own controls.
 
         Moonraker accepts OctoPrint's job commands without acting on them, so a connection whose kind can't be
         told is an error rather than a guess.
@@ -2220,50 +2156,14 @@ class CuraTools:
             return None
         if wanted:
             return moonraker[0]
-        allowed = MOONRAKER_CONTROL[verb][1]
+        allowed = moonraker_printers.CONTROL[verb][1]
         busy = [i for i in moonraker
-                if self._moonraker_job(self._octoprint_api(i, MOONRAKER_JOB_QUERY, 10.0, native=True))["public"]
-                .get("state") in allowed]
+                if moonraker_printers.read_job(self, i, 10.0)["public"].get("state") in allowed]
         if len(busy) + (1 if others_busy else 0) > 1:
             raise ToolCallError("More than one printer could %s. Name it with device (see get_printer_status)." % verb)
         if busy:
             return busy[0]
-        return None if others_busy else moonraker[0]  # the Moonraker check below explains why nothing can be done
-
-    def _moonraker_control(self, device_id, verb):
-        """Pause, resume or cancel through Moonraker's own API, then check that the printer's state changed."""
-        endpoint, allowed, done = MOONRAKER_CONTROL[verb]
-        query = lambda: self._moonraker_job(self._octoprint_api(device_id, MOONRAKER_JOB_QUERY, 10.0, native=True))
-        before = query()
-        state, name = before["public"].get("state"), before["name"]
-        if state not in allowed:
-            raise ToolCallError("Can't %s: the printer is %s%s." % (
-                verb, state or "in an unknown state", " (file %s)" % name if name else ""))
-        result = {"action": verb, "device": device_id, "file": name, "state_before": state}
-        try:
-            # Moonraker answers once Klipper has run the PAUSE/RESUME/CANCEL_PRINT macro, which can take a while.
-            self._octoprint_api(device_id, endpoint, 60.0, native=True, method="POST")
-        except _ApiError as exc:
-            raise ToolCallError("Moonraker refused to %s the print: %s" % (verb, exc))
-        except ToolCallError as exc:
-            result["note"] = "%s The printer may still be acting on it." % exc
-        now, deadline = state, time.time() + MOONRAKER_CONFIRM_S
-        while True:
-            try:
-                now = query()["public"].get("state")
-            except ToolCallError:
-                pass
-            if now in done or time.time() >= deadline:
-                break
-            time.sleep(1.0)
-        result["state_now"] = now
-        result["confirmed"] = now in done
-        if not result["confirmed"]:
-            result["warning"] = ("The printer still reports %r, not %s. Check it (get_print_progress or the printer's "
-                                 "screen) before trying again." % (now, " or ".join(repr(d) for d in done)))
-        result["printer"] = self._main.run(
-            lambda: self._describe_device(next(d for d in self._printer_devices() if d.getId() == device_id)))
-        return result
+        return None if others_busy else moonraker[0]  # the Moonraker check explains why nothing can be done
 
     def _tool_pause_print(self, args):
         return self._control_print(args, "pause", ("printing",), "pause")
@@ -2286,8 +2186,7 @@ class CuraTools:
             # empty or missing (no job; with the Moonraker plugin no temperatures either), so ask Klipper.
             if self._moonraker(device_id, 3.0):
                 try:
-                    live[device_id] = self._moonraker_job(
-                        self._octoprint_api(device_id, MOONRAKER_JOB_QUERY, 4.0, native=True))
+                    live[device_id] = moonraker_printers.read_job(self, device_id, 4.0)
                 except ToolCallError as exc:
                     live[device_id] = {"error": str(exc)}
 
@@ -2296,7 +2195,7 @@ class CuraTools:
             for info in devices:
                 job = live.get(info["id"])
                 if job is not None:
-                    self._merge_klipper_status(info, job)
+                    moonraker_printers.merge_status(info, job)
             result = {"devices": devices}
             if not devices:
                 result["note"] = ("Cura has no printer connection for the active printer. For OctoPrint, install the "
@@ -2304,28 +2203,6 @@ class CuraTools:
                                   "Preferences > Printers > Connect OctoPrint.")
             return result
         return self._main.run(run)
-
-    @staticmethod
-    def _merge_klipper_status(info, job):
-        """Put Klipper's state, temperatures and job into a get_printer_status device entry."""
-        moon = info.setdefault("moonraker", {})
-        if "error" in job:
-            moon["note"] = "Couldn't read the printer from Moonraker: %s" % job["error"]
-            return
-        live = job["live"]
-        if "klipper" in live:
-            moon["klipper"] = live["klipper"]
-            if "klipper_message" in live:
-                moon["klipper_message"] = live["klipper_message"]
-        moon["job"] = job["public"]
-        for printer in info.get("printers") or []:
-            printer.pop("job", None)
-            printer["state"] = job["public"].get("state") or printer.get("state")
-            if "bed_c" in live:
-                printer["bed_c"] = live["bed_c"]
-            if "hotend_c" in live:
-                printer["hotends_c"] = [dict(extruder=0, **live["hotend_c"])]
-            break  # Moonraker drives one printer
 
     def _tool_send_to_printer(self, args):
         if args.get("confirm") is not True:
@@ -2368,9 +2245,9 @@ class CuraTools:
                 raise ToolCallError("No printer device %r. Available: %s" % (
                     wanted, ", ".join(d.getId() for d in devices) or "none"))
             return matches[0]
-        octo = [d for d in devices if self._is_job_device(d)]
-        if len(octo) == 1 or len(devices) == 1:
-            return (octo or devices)[0]
+        jobs = [d for d in devices if self._is_job_device(d)]
+        if len(jobs) == 1 or len(devices) == 1:
+            return (jobs or devices)[0]
         if not devices:
             raise ToolCallError("Cura has no printer connection for the active printer (see get_printer_status).")
         raise ToolCallError("Several printer devices; pass device: %s" % ", ".join(d.getId() for d in devices))
@@ -2378,28 +2255,17 @@ class CuraTools:
     def _send_to_printer(self, args):
         wanted = args.get("device")
         timeout = float(args.get("timeout_s", 120))
-
-        # The Moonraker plugin keeps no connection, so ask Klipper whether it's ready before handing it the job.
-        plugin_id = self._main.run(lambda: (lambda d: d.getId() if self._is_moonraker_plugin(d) else None)(
-            self._send_device(wanted)))
-        if plugin_id:
-            try:
-                info = self._octoprint_api(plugin_id, "server/info", 8.0, native=True)
-            except ToolCallError as exc:
-                raise ToolCallError("Couldn't reach the printer through the Moonraker plugin, so nothing was sent: %s"
-                                    % exc)
-            klippy = (info.get("result") or {}).get("klippy_state")
-            if klippy != "ready":
-                raise ToolCallError("Klipper is %s, not ready, so nothing was sent. Check the printer." % klippy)
+        device_id, connection = self._main.run(
+            lambda: (lambda d: (d.getId(), self._connection(d)))(self._send_device(wanted)))
+        connection.check_ready(self, device_id)
         upload = {}
 
         def start():
             if self._backend_state() != int(BackendState.Done):
                 raise ToolCallError("No completed slice (slice state: %s). Call slice first."
                                     % STATE_NAMES.get(self._backend_state()))
-            device = self._send_device(wanted)
-            moonraker_plugin = self._is_moonraker_plugin(device)
-            if not moonraker_plugin and int(getattr(device, "connectionState", -1)) not in (
+            device = self._device(device_id)
+            if connection.requires_connection() and int(getattr(device, "connectionState", -1)) not in (
                     int(ConnectionState.Connected), int(ConnectionState.Busy)):
                 raise ToolCallError("%s is not connected (%s)." % (
                     device.getName(), getattr(device, "connectionText", "") or self._connection_state(device)))
@@ -2411,17 +2277,7 @@ class CuraTools:
             job_name = app.getPrintInformation().jobName
             old_error = getattr(device, "_error_message", None)
             root = app.getController().getScene().getRoot()
-            if moonraker_plugin:
-                # The plugin reports the end of its upload with the output device's write signals.
-                def succeeded(*_):
-                    upload.setdefault("result", "success")
-
-                def failed(*_):
-                    upload.setdefault("result", "error")
-
-                upload["slots"] = (device, succeeded, failed)
-                device.writeSuccess.connect(succeeded)
-                device.writeError.connect(failed)
+            connection.before_write(self, device, upload)
             try:
                 # Same call as Cura's print button (OutputDeviceManagerProxy._writeToDevice).
                 device.requestWrite([root], job_name, None, app.getMeshFileHandler(), filter_by_machine=True,
@@ -2432,30 +2288,13 @@ class CuraTools:
                 raise ToolCallError("%s is busy." % device.getName())
             except OutputDeviceError.WriteRequestFailedError as exc:
                 raise ToolCallError("%s refused the job: %s" % (device.getName(), exc))
-            options = getattr(device, "_upload_options", None)
-            auto_print = getattr(options, "autoPrint", None)  # configured by requestWrite just now
-            if auto_print is None and self._is_octoprint(device):
-                auto_print = self._octoprint_auto_print()
-            asks = bool(getattr(device, "confirmUploadOptions", False))
-            if moonraker_plugin:
-                auto_print = bool(getattr(device, "_uploadStartPrintJob", False))
-                asks = bool(getattr(device, "_uploadDialog", True))
-            return device.getId(), job_name, old_error, auto_print, asks, self._is_octoprint(device), moonraker_plugin
-
-        def release():
-            slots = upload.pop("slots", None)
-            if slots:
-                device, succeeded, failed = slots
-                for signal, slot in ((device.writeSuccess, succeeded), (device.writeError, failed)):
-                    try:
-                        signal.disconnect(slot)
-                    except Exception:
-                        pass
+            auto_print, asks = connection.upload_options(self, device)
+            return job_name, old_error, auto_print, asks
 
         try:
-            device_id, job_name, old_error, auto_print, asks, octoprint, moonraker_plugin = self._main.run(start)
+            job_name, old_error, auto_print, asks = self._main.run(start)
         except Exception:
-            self._main.run(release)
+            self._main.run(lambda: connection.release(self, upload))
             raise
         result = {"device": device_id, "job_name": job_name}
         if auto_print is not None:
@@ -2466,104 +2305,13 @@ class CuraTools:
                                      "is ready. Stop it with cancel_print (or Abort in Cura / OctoPrint).")
 
         def device_now():
-            for device in self._printer_devices():
-                if device.getId() == device_id:
-                    return device
-            return None
+            return next((d for d in self._printer_devices() if d.getId() == device_id), None)
 
-        if octoprint and asks:
-            result["status"] = "waiting_for_confirmation"
-            result["note"] = ("Cura is showing the OctoPrint upload options dialog. The job is sent once the user "
-                              "confirms it in Cura.")
+        sent = {"device_id": device_id, "old_error": old_error, "auto_print": auto_print, "asks": asks,
+                "timeout": timeout, "upload": upload, "device_now": device_now}
+        connection.follow_upload(self, sent, result)
+        if result.get("status") == "waiting_for_confirmation":
             return result
-
-        if moonraker_plugin:
-            if asks:
-                self._main.run(release)
-                result["status"] = "waiting_for_confirmation"
-                result["note"] = ("Cura is showing the Moonraker plugin's upload dialog. The job is sent once the user "
-                                  "confirms it in Cura; its 'start print' box there decides whether it prints.")
-                result.pop("will_start_printing", None)
-                result.pop("warning", None)
-                return result
-            done = self._wait_for(lambda: "result" in upload, timeout)
-            self._main.run(release)
-            if done and upload["result"] == "error":
-                raise ToolCallError("The Moonraker plugin couldn't upload the job; Cura shows its error message.")
-            result["status"] = ("print_started" if auto_print else "uploaded") if done else "uploading"
-            if not done:
-                result["note"] = "The upload is still running; check get_print_progress shortly."
-            elif not auto_print:
-                result["note"] = "The file is on the printer but not printing (the plugin is set to upload only)."
-        elif octoprint:
-            # Follow the plugin's own state: it shows a progress message while uploading and clears it when
-            # OctoPrint has stored the file. A failed upload hides that message and shows its error in the same
-            # callback, so an error that appears while the message is still up comes from the plugin's status
-            # polling (e.g. a brief /api/job error): the upload carries on, and reporting a failure then could make
-            # a client send the job again and start a second print.
-            def poll():
-                device = device_now()
-                if device is None:
-                    return "gone", None, None
-                error = getattr(device, "_error_message", None)
-                uploading = getattr(device, "_progress_message", None) is not None
-                if error is not None and error is not old_error and error not in transient:
-                    try:
-                        text = error.getText()
-                    except Exception:
-                        text = "OctoPrint reported an error (see the Cura window)."
-                    if uploading:
-                        transient.append(error)
-                        return "uploading", None, text
-                    return "error", text, None
-                if getattr(device, "_waiting_for_printer", False):
-                    return "waiting_for_printer", None, None
-                if getattr(device, "_waiting_for_analysis", False):
-                    return "waiting_for_analysis", None, None
-                return ("uploading" if uploading else "idle"), None, None
-
-            transient = []
-            deadline = time.monotonic() + timeout
-            seen_upload = False
-            status = "requested"
-            while time.monotonic() < deadline:
-                state, detail, passing = self._main.run(poll)
-                if passing:
-                    result.setdefault("warnings", []).append(
-                        "OctoPrint reported %r during the upload; the upload carried on." % passing)
-                if state == "error":
-                    raise ToolCallError("OctoPrint: %s%s Check get_printer_status before sending again: the job may "
-                                        "still have reached OctoPrint." % (
-                                            detail, " Cura offers to queue the job instead; see the Cura window."
-                                            if "busy" in (detail or "").lower() or "offline" in (detail or "").lower()
-                                            else ""))
-                if state in ("waiting_for_printer", "waiting_for_analysis", "gone"):
-                    status = state
-                    break
-                if state == "uploading":
-                    seen_upload = True
-                elif seen_upload:
-                    status = "print_started" if auto_print else "uploaded"
-                    break
-                time.sleep(0.5)
-            else:
-                status = "uploading" if seen_upload else "requested"
-            result["status"] = status
-            notes = {
-                "uploading": "The upload is still running; check get_printer_status shortly.",
-                "requested": "Cura accepted the job but the upload hasn't started yet; check the Cura window.",
-                "waiting_for_printer": "OctoPrint is connecting to (or powering on) the printer. The job is uploaded "
-                                       "and starts printing as soon as the printer is ready. Cura shows a "
-                                       "message with Queue/Cancel options; Cancel there stops it.",
-                "waiting_for_analysis": "OctoPrint is analysing the file before printing.",
-                "gone": "The printer device disappeared from Cura during the upload.",
-                "uploaded": "The file is on OctoPrint but not printing (the plugin is set to upload only).",
-            }
-            if status in notes:
-                result["note"] = notes[status]
-        else:
-            result["status"] = "sent"
-            result["note"] = "Cura handed the job to the device; use get_printer_status to follow it."
 
         time.sleep(0.5)
         device = self._main.run(device_now)
@@ -3472,16 +3220,15 @@ class CuraTools:
         busy = [d for d in devices if d.activePrinter is not None and d.activePrinter.activePrintJob is not None]
         return (busy or [d for d in devices if self._is_job_device(d)] or devices)[0]
 
-    def _octoprint_api(self, device_id, target, timeout, native=False, method="GET"):
-        """Call the printer's API through the OctoPrint plugin's connection; returns the parsed JSON.
+    def _printer_api(self, device_id, target, timeout, native=False, method="GET"):
+        """Call the printer's API over its plugin's connection; returns the parsed JSON.
 
-        target is an OctoPrint API path ("job"), or with native=True a path from the server's root, for Moonraker's
-        own API ("printer/objects/query?..."). Either way the plugin builds the request and adds its own key and
-        login headers, which are never read here.
+        target is a path of the connection's own API ("job" for OctoPrint), or with native=True a path from the
+        server's root, for Moonraker's own API ("printer/objects/query?..."). Either way the plugin builds the
+        request and adds its own key and login headers, which are never read here.
         """
         from PyQt6.QtNetwork import QNetworkReply, QNetworkRequest
 
-        server = "Moonraker" if native else "OctoPrint"
         box = {}
 
         def on_finished(reply):  # main thread
@@ -3498,22 +3245,13 @@ class CuraTools:
                 self._cond.notify_all()
 
         def start():
-            device = next((d for d in self._printer_devices() if d.getId() == device_id), None)
-            if device is None:
-                raise ToolCallError("%s is gone from Cura." % device_id)
-            if native and self._is_moonraker_plugin(device):
-                self._send_with_moonraker_plugin(device, target, method, on_finished)
-                return
-            if native:
-                box["reply"] = self._send_native(device, target, method, on_finished)
-                return
-            if not callable(getattr(device, "get", None)):
-                raise ToolCallError("%s can't be queried." % device_id)
-            # The device files completion callbacks by URL, so a request for plain "job" would replace the
-            # plugin's own polling callback. A query string of our own keeps the two apart.
-            device.get(target + ("&" if "?" in target else "?") + "source=cura-mcp", on_finished)
+            device = self._device(device_id)
+            connection = self._connection(device)
+            box["server"] = "Moonraker" if native else (connection.server or device.getName())
+            box["reply"] = connection.request(self, device, target, method, native, on_finished)
 
         self._main.run(start)
+        server = box.get("server", "The printer")
         if not self._wait_for(lambda: box.get("done"), timeout):
             raise ToolCallError("%s didn't answer within %.0f s." % (server, timeout))
         try:
@@ -3532,76 +3270,9 @@ class CuraTools:
         return data
 
     def _moonraker(self, device_id, timeout=8.0):
-        """Whether a connection is Moonraker: the Moonraker plugin's devices always are, and an OctoPrint
-        connection can be Moonraker's OctoPrint emulation (Klipper printers such as the Creality K2). True/False,
-        or None when the server didn't answer either way. Remembered per connection.
-
-        Moonraker only emulates part of OctoPrint: its /api/job is always empty and it has no job control, so
-        progress and pause/resume/cancel go to its own API instead.
-        """
-        def key():
-            device = next((d for d in self._printer_devices() if d.getId() == device_id), None)
-            if device is not None and self._is_moonraker_plugin(device):
-                return None
-            return device_id, getattr(device, "_base_url", None)
-
-        cache_key = self._main.run(key)
-        if cache_key is None:
-            return True
-        if cache_key in self._moonraker_known:
-            return self._moonraker_known[cache_key]
-        try:
-            info = self._octoprint_api(device_id, "server/info", min(timeout, 8.0), native=True)
-            known = isinstance(info.get("result"), dict) and "klippy_state" in info["result"]
-        except _ApiError as exc:
-            if exc.status not in (403, 404, 405):  # OctoPrint itself: 404 (or 403 without a login)
-                return None
-            known = False
-        except ToolCallError:
-            return None
-        self._moonraker_known[cache_key] = known
-        return known
-
-    @staticmethod
-    def _send_with_moonraker_plugin(device, path, method, on_finished):
-        """Send a Moonraker API request through the Moonraker plugin's own request helper, which adds its key."""
-        send = getattr(device, "_sendRequest", None)
-        if not callable(send):
-            raise ToolCallError("This version of the Moonraker plugin doesn't let its connection be used for requests.")
-
-        def failed(reply, error=None):
-            on_finished(reply)
-
-        if method == "POST":
-            send(path, data=b"{}", dataIsJSON=True, on_success=on_finished, on_error=failed)
-        else:
-            send(path, on_success=on_finished, on_error=failed)
-
-    @staticmethod
-    def _send_native(device, path, method, on_finished):
-        """Send a request outside OctoPrint's api/ prefix (Moonraker's own API) over the plugin's connection.
-
-        The device only builds URLs under api/, so build the request with its own request builder, which adds the
-        plugin's key and login headers (never read here), and point it at path under the server's root.
-        """
-        from PyQt6.QtCore import QUrl
-
-        build = getattr(device, "_createEmptyRequest", None)
-        base = getattr(device, "_base_url", None)
-        validate = getattr(device, "_validateManager", None)
-        if not (callable(build) and callable(validate) and isinstance(base, str) and base):
-            raise ToolCallError("This version of the OctoPrint Connection plugin doesn't let Moonraker's own API be "
-                                "reached through its connection.")
-        validate()
-        manager = getattr(device, "_manager", None)
-        if manager is None:
-            raise ToolCallError("The OctoPrint Connection plugin has no network connection for %s." % device.getId())
-        request = build(path)
-        request.setUrl(QUrl(base + path))
-        reply = manager.post(request, b"{}") if method == "POST" else manager.get(request)
-        # Not registered with the device: its callbacks are filed by URL, and this answer is ours alone.
-        reply.finished.connect(lambda: on_finished(reply))
-        return reply
+        """Whether the connection reaches Moonraker (Klipper): True/False, or None when it can't be told."""
+        connection = self._main.run(lambda: self._connection(self._device(device_id)))
+        return connection.is_moonraker(self, device_id, timeout)
 
     # ---------------------------------------------------------- layer tracking
     def _remember_layer_index(self, data, job_name):
@@ -3676,9 +3347,9 @@ class CuraTools:
         moonraker = self._moonraker(device_id, timeout)
         try:
             if moonraker:
-                job = self._moonraker_job(self._octoprint_api(device_id, MOONRAKER_JOB_QUERY, timeout, native=True))
+                job = moonraker_printers.read_job(self, device_id, timeout)
             else:
-                job = self._octoprint_job(self._octoprint_api(device_id, "job", timeout))
+                job = octoprint_printers.parse_job(self._printer_api(device_id, "job", timeout))
         except ToolCallError as exc:
             result["note"] = "Couldn't read the job from %s: %s" % ("Moonraker" if moonraker else "OctoPrint", exc)
             return result
@@ -3729,140 +3400,136 @@ class CuraTools:
                                        "log_print(id=%d, ...)." % (job["ended"], entry["id"]))
         return result
 
-    @staticmethod
-    def _octoprint_job(data):
-        """The job from OctoPrint's /api/job, in the form _print_progress uses."""
-        file_info = (data.get("job") or {}).get("file") or {}
-        progress = data.get("progress") or {}
-        octo = {"state": data.get("state"), "file": file_info.get("name")}
-        if file_info.get("size") is not None:
-            octo["file_size_bytes"] = file_info["size"]
-        completion = progress.get("completion")
-        if completion is not None:
-            octo["completion_pct"] = _r(completion, 1)
-        for key, name in (("printTime", "print_time_s"), ("printTimeLeft", "print_time_left_s")):
-            if progress.get(key) is not None:
-                octo[name] = int(progress[key])
-                octo[name[:-2]] = _format_duration(progress[key])
-        if progress.get("printTimeLeftOrigin"):
-            octo["time_left_estimate"] = progress["printTimeLeftOrigin"]
-        state = (data.get("state") or "").lower()
-        ended = completion is not None and completion >= 100 \
-            and not state.startswith(("printing", "paused", "pausing", "finishing"))
-        return {"server": "octoprint", "public": octo, "name": file_info.get("name"), "size": file_info.get("size"),
-                "filepos": progress.get("filepos"), "ended": "finished" if ended else None}
-
-    @staticmethod
-    def _moonraker_job(data):
-        """The job from Klipper's print_stats and virtual_sdcard (through Moonraker), in the same form."""
-        status = (data.get("result") or {}).get("status") or {}
-        stats = status.get("print_stats") or {}
-        card = status.get("virtual_sdcard") or {}
-        state = stats.get("state")
-        name = stats.get("filename") or None
-        size = card.get("file_size") or None
-        idle = state in (None, "standby") and not name
-        public = {"state": state, "file": name}
-        if not idle:
-            if size:
-                public["file_size_bytes"] = size
-            progress = card.get("progress")
-            if isinstance(progress, (int, float)):
-                public["completion_pct"] = _r(progress * 100, 1)
-            printing = stats.get("print_duration")
-            if isinstance(printing, (int, float)):
-                public["print_time_s"] = int(printing)
-                public["print_time"] = _format_duration(printing)
-                if state in ("printing", "paused") and isinstance(progress, (int, float)) and 0.02 <= progress < 1:
-                    left = printing / progress - printing
-                    public["print_time_left_s"] = int(left)
-                    public["print_time_left"] = _format_duration(left)
-                    public["time_left_estimate"] = "from the position in the file (Klipper has no slicer estimate)"
-            info = stats.get("info") or {}
-            if info.get("total_layer"):
-                public["printer_layer"] = {"current": info.get("current_layer"), "total": info.get("total_layer")}
-            if stats.get("message"):
-                public["message"] = stats["message"]
-        ended = {"complete": "finished", "cancelled": "been cancelled", "error": "stopped with an error"}.get(state)
-        live = {}
-        webhooks = status.get("webhooks") or {}
-        if webhooks.get("state"):
-            live["klipper"] = webhooks["state"]  # ready, startup, shutdown or error
-            if webhooks["state"] != "ready" and webhooks.get("state_message"):
-                live["klipper_message"] = str(webhooks["state_message"])[:300]
-        for key, name in (("heater_bed", "bed_c"), ("extruder", "hotend_c")):
-            heater = status.get(key) or {}
-            if isinstance(heater.get("temperature"), (int, float)):
-                live[name] = {"actual": _r(heater["temperature"], 1), "target": _r(heater.get("target"), 1)}
-        return {"server": "moonraker", "public": public, "name": name, "size": size,
-                "filepos": card.get("file_position") if not idle else None, "ended": ended, "live": live}
-
     def _tool_get_print_progress(self, args):
         return self._print_progress(args.get("device"), float(args.get("timeout_s", 10)))
 
-    # ------------------------------------------------------------------ camera
-    @staticmethod
-    def _webcams(device):
-        if type(device).__name__ == "MoonrakerOutputDevice":
-            # The Moonraker plugin keeps one camera URL (its "Camera URL" setting) on the printer model.
-            printer = getattr(device, "activePrinter", None)
-            url = getattr(printer, "cameraUrl", None)
-            text = url.toString() if url is not None and hasattr(url, "toString") else str(url or "")
-            if not text:
-                return []
+    def _tool_get_loaded_materials(self, args):
+        timeout = float(args.get("timeout_s", 10))
+
+        def cura_side():
+            status = self._status()
+            extruders = [{"extruder": e.get("position"), "enabled": e.get("enabled"), "material": e.get("material"),
+                          "material_type": e.get("material_type"), "colour": e.get("material_color")}
+                         for e in status.get("extruders") or []]
             try:
-                rotation = int(float(getattr(printer, "cameraImageRotation", 0) or 0))
-            except (TypeError, ValueError):
-                rotation = 0
-            return [{"name": "_default", "stream_url": text, "rotation": rotation,
-                     "mirror": bool(getattr(printer, "cameraImageMirror", False))}]
-        model = getattr(device, "webcamsModel", None)
-        items = getattr(model, "items", None) if model is not None else None
-        if callable(items):
-            items = items()
-        return [dict(item) for item in (items or []) if item.get("stream_url")]
+                device = self._pick_device(args.get("device"))
+            except ToolCallError as exc:
+                if args.get("device"):
+                    raise
+                return (status.get("printer") or {}).get("name"), extruders, None, str(exc)
+            return (status.get("printer") or {}).get("name"), extruders, device.getId(), None
+
+        printer_name, extruders, device_id, no_device = self._main.run(cura_side)
+        result = {"cura_printer": printer_name, "cura_extruders": extruders}
+        notes = []
+        if device_id is None:
+            notes.append(no_device)
+        elif not self._moonraker(device_id, timeout):
+            result["device"] = device_id
+            notes.append("Only Klipper printers (through Moonraker) report which filament is loaded; this connection "
+                         "doesn't, so only Cura's side is shown.")
+        else:
+            result["device"] = device_id
+            accessories = moonraker_printers.read_accessories(self, device_id, timeout)
+            result["accessories"] = accessories
+            if not accessories:
+                notes.append("The printer reports no filament system.")
+            by_number = {e["extruder"]: e for e in extruders}
+            for accessory in accessories:
+                for unit in accessory.get("units") or []:
+                    for slot in unit.get("slots") or []:
+                        extruder = by_number.get(int(slot["tool"][1:]))
+                        if extruder is None:
+                            continue
+                        slot["cura_extruder"] = extruder["extruder"]
+                        if slot.get("loaded"):
+                            slot["cura_material"] = extruder["material"]
+                            slot["matches_cura"] = (str(extruder.get("material_type") or "").lower()
+                                                    == str(slot.get("material") or "").lower())
+            if any(a.get("accessory") == "cfs" for a in accessories):
+                if len(extruders) < 2:
+                    notes.append("Cura's printer %r has one extruder, so prints use only T0 (slot 1A). Printing with "
+                                 "several slots needs a Cura printer with one extruder per slot." % printer_name)
+                notes.append("Slot numbering (T0 = 1A, T1 = 1B, ...) follows Creality Print and the firmware's "
+                             "M8200 macro.")
+        if notes:
+            result["notes"] = notes
+        return result
+
+    # ------------------------------------------------------------------ camera
+    def _webcams(self, device):
+        return self._connection(device).cameras(device)
 
     @staticmethod
     def _camera_name(camera):
         name = camera.get("name") or "_default"
         return "default" if name == "_default" else name
 
-    def _find_camera(self, wanted, camera):
-        """(device id, camera dict, all camera names) on the main thread."""
-        devices = [d for d in self._printer_devices() if not wanted or d.getId() == wanted]
-        if wanted and not devices:
-            raise ToolCallError("No printer device %r." % wanted)
-        cameras = [(d, c) for d in devices for c in self._webcams(d)]
-        if not cameras:
-            raise ToolCallError("No camera is set up%s. Cura gets cameras from OctoPrint's webcam settings (they "
-                                "show in Cura's Monitor tab) or from the Moonraker plugin's Camera URL setting."
-                                % (" for %s" % wanted if wanted else ""))
-        names = [self._camera_name(c) for _, c in cameras]
-        if camera is None:
-            chosen = cameras[0]
-        elif isinstance(camera, int) and not isinstance(camera, bool):
-            if not 0 <= camera < len(cameras):
-                raise ToolCallError("camera must be 0..%d" % (len(cameras) - 1))
-            chosen = cameras[camera]
-        else:
-            matches = [pair for pair, name in zip(cameras, names) if name.lower() == str(camera).strip().lower()]
-            if not matches:
-                raise ToolCallError("No camera %r. Cameras: %s" % (camera, ", ".join(names)))
-            chosen = matches[0]
-        return chosen[0].getId(), dict(chosen[1]), names
+    def _camera_sources(self, wanted, timeout):
+        """[(device id, camera dict)] for the printer devices (or the one wanted), plus [(device id, connection,
+        base url)] and notes. The plugin's own cameras come first, then those the server lists (e.g. Moonraker's
+        webcams), without duplicates."""
+        def collect():
+            devices = [d for d in self._printer_devices() if not wanted or d.getId() == wanted]
+            if wanted and not devices:
+                raise ToolCallError("No printer device %r." % wanted)
+            found = []
+            for device in devices:
+                connection = self._connection(device)
+                found.append((device.getId(), connection, connection.base_url(device),
+                              [dict(c) for c in self._webcams(device)]))
+            return found
 
-    def _fetch_camera_image(self, stream_url, timeout):
+        cameras, devices, notes = [], [], []
+        for device_id, connection, base, configured in self._main.run(collect):
+            devices.append((device_id, connection, base))
+            try:
+                listed = connection.discover_cameras(self, device_id, base, min(timeout, 8.0))
+            except ToolCallError as exc:
+                listed = []
+                notes.append("Couldn't read the camera list from %s: %s" % (connection.server or device_id, exc))
+            seen = {_redact_url(u) for c in configured for u in (c.get("stream_url"), c.get("snapshot_url")) if u}
+            for cam in configured + [c for c in listed
+                                     if not {_redact_url(u) for u in (c.get("stream_url"), c.get("snapshot_url"))
+                                             if u} & seen]:
+                cameras.append((device_id, cam))
+        return cameras, devices, notes
+
+    def _camera_hints(self, devices, timeout):
+        hints = []
+        for device_id, connection, base in devices:
+            try:
+                hint = connection.camera_hint(self, device_id, base, timeout)
+            except ToolCallError:
+                hint = None
+            if hint:
+                hints.append(hint)
+        return hints
+
+    @staticmethod
+    def _camera_failure(url, exc):
+        reason = getattr(exc, "reason", None) or exc
+        text = "%s: %s" % (_redact_url(url), reason)
+        if getattr(exc, "code", None) == 502 and "/webcam" in urllib.parse.urlsplit(url).path:
+            text += " (the web frontend's /webcam/ proxy has no camera service behind it)"
+        return text
+
+    def _fetch_camera_image(self, camera, timeout):
         """JPEG/PNG bytes from a webcam: its snapshot URL if it has one, else the first frame of the stream."""
         headers = {"User-Agent": "%s/%s" % (SERVER_NAME, SERVER_VERSION)}
         auth = None
-        parts = urllib.parse.urlsplit(stream_url)
+        stream_url, snapshot = camera.get("stream_url"), camera.get("snapshot_url")
+        parts = urllib.parse.urlsplit(stream_url or snapshot)
         if parts.username is not None:
             # The plugin puts OctoPrint's HTTP basic-auth login into the URL when one is configured. Send it the
             # way the plugin's camera view does (never to a redirect target), and never show it.
             login = "%s:%s" % (urllib.parse.unquote(parts.username), urllib.parse.unquote(parts.password or ""))
             auth = "Basic " + base64.b64encode(login.encode("utf-8")).decode("ascii")
-            stream_url = _redact_url(stream_url)
-        candidates = [url for url in (_snapshot_url(stream_url), stream_url) if url]
+        candidates = []
+        for url in (snapshot, stream_url and _snapshot_url(stream_url), stream_url):
+            url = _redact_url(url) if url else None
+            if url and url not in candidates:
+                candidates.append(url)
         errors = []
         for url in candidates:
             request = urllib.request.Request(url, headers=headers)
@@ -3871,12 +3538,12 @@ class CuraTools:
             try:
                 data = self._read_camera(request, timeout)
             except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
-                errors.append("%s: %s" % (url, getattr(exc, "reason", None) or exc))
+                errors.append(self._camera_failure(url, exc))
                 continue
             if data:
                 return data, url
             errors.append("%s: no image in the response" % url)
-        raise ToolCallError("Couldn't get an image from the camera. %s" % "; ".join(errors))
+        raise ToolCallError("; ".join(errors))
 
     @staticmethod
     def _read_camera(request, timeout):
@@ -3892,7 +3559,7 @@ class CuraTools:
         return data if data.startswith((b"\xff\xd8", b"\x89PNG")) else None
 
     @staticmethod
-    def _prepare_image(data, rotation=0, mirror=False, max_size=1280):
+    def _prepare_image(data, rotation=0, mirror=False, max_size=1280, flip_horizontal=False):
         """Turn the image like Cura's Monitor tab shows it and fit it in max_size; returns (bytes, mime, w, h)."""
         from PyQt6.QtGui import QImage, QTransform
 
@@ -3901,8 +3568,9 @@ class CuraTools:
         if image is None or image.isNull():
             return data, mime, None, None
         changed = False
-        if mirror:
-            image = image.mirrored(False, True)  # NetworkMJPGImage paints QImage.mirrored(), a vertical flip
+        if mirror or flip_horizontal:
+            # NetworkMJPGImage paints QImage.mirrored(), a vertical flip; Moonraker webcams can flip either way.
+            image = image.mirrored(bool(flip_horizontal), bool(mirror))
             changed = True
         if rotation % 360:
             image = image.transformed(QTransform().rotate(rotation))
@@ -3921,19 +3589,58 @@ class CuraTools:
         return encoded, "image/jpeg", image.width(), image.height()
 
     def _grab_camera(self, wanted, camera, max_size, timeout):
-        device_id, cam, names = self._main.run(lambda: self._find_camera(wanted, camera))
-        data, url = self._fetch_camera_image(cam["stream_url"], timeout)
-        rotation, mirror = int(cam.get("rotation") or 0), bool(cam.get("mirror"))
-        image, mime, width, height = self._prepare_image(data, rotation, mirror, max_size)
-        info = {"device": device_id, "camera": self._camera_name(cam), "captured_at": _now_iso(),
-                "source": _redact_url(url)}
-        if len(names) > 1:
-            info["cameras"] = names
-        if width:
-            info["width"], info["height"] = width, height
-        if rotation % 360 or mirror:
-            info["orientation"] = "turned as in Cura's Monitor tab (rotation %d, mirrored %s)" % (rotation, mirror)
-        return image, mime, info
+        """A picture from the camera asked for, or else from the first camera that gives one: the plugin's own
+        cameras first, then those the printer's server lists. When none does, say why if the connection can tell
+        (e.g. a Creality camera that only streams WebRTC)."""
+        cameras, devices, notes = self._camera_sources(wanted, timeout)
+        names = [self._camera_name(c) for _, c in cameras]
+        if camera is None:
+            tries = cameras
+        elif isinstance(camera, int) and not isinstance(camera, bool):
+            if not 0 <= camera < len(cameras):
+                raise ToolCallError("camera must be 0..%d" % (len(cameras) - 1) if cameras else
+                                    "There are no cameras.")
+            tries = [cameras[camera]]
+        else:
+            tries = [pair for pair, name in zip(cameras, names) if name.lower() == str(camera).strip().lower()]
+            if not tries:
+                raise ToolCallError("No camera %r. Cameras: %s" % (camera, ", ".join(names) or "none"))
+        errors = []
+        for device_id, cam in tries:
+            try:
+                data, url = self._fetch_camera_image(cam, timeout)
+            except ToolCallError as exc:
+                errors.append("%s camera %r: %s" % (device_id, self._camera_name(cam), exc) if len(tries) > 1
+                              else str(exc))
+                continue
+            rotation, mirror = int(cam.get("rotation") or 0), bool(cam.get("mirror"))
+            flip = bool(cam.get("flip_horizontal"))
+            image, mime, width, height = self._prepare_image(data, rotation, mirror, max_size, flip)
+            info = {"device": device_id, "camera": self._camera_name(cam), "captured_at": _now_iso(),
+                    "source": _redact_url(url)}
+            if cam.get("origin") == "moonraker":
+                info["camera_from"] = "Moonraker's webcam list"
+            if len(names) > 1:
+                info["cameras"] = names
+            if width:
+                info["width"], info["height"] = width, height
+            if rotation % 360 or mirror or flip:
+                info["orientation"] = "turned as the printer's camera settings say (rotation %d, %s)" % (
+                    rotation, ", ".join(n for n, on in (("flipped vertically", mirror),
+                                                        ("flipped horizontally", flip)) if on) or "not flipped")
+            if errors:
+                info["skipped_cameras"] = errors
+            if notes:
+                info["notes"] = notes
+            return image, mime, info
+        hints = self._camera_hints(devices, timeout)
+        if not cameras:
+            message = ("No camera is set up%s. Cura gets cameras from OctoPrint's webcam settings (they show in "
+                       "Cura's Monitor tab) or from the Moonraker plugin's Camera URL setting; Klipper printers "
+                       "can also list webcams in Moonraker." % (" for %s" % wanted if wanted else ""))
+        else:
+            message = "Couldn't get an image from the camera. %s" % "; ".join(errors)
+        raise ToolCallError(" ".join([message] + notes + hints))
 
     def _tool_get_webcam_snapshot(self, args):
         max_size = max(160, min(4096, int(args.get("max_size", 1280))))

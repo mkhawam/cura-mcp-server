@@ -64,6 +64,10 @@ New-Item -ItemType Directory -Force (Split-Path $pluginDir) | Out-Null
 New-Item -ItemType Directory -Force $pluginDir | Out-Null
 Get-ChildItem $source -File | Where-Object { $_.Extension -in '.py', '.json' } |
     Copy-Item -Destination $pluginDir
+# Printer connections and accessories live in a package of their own.
+$printers = Join-Path $pluginDir 'printers'
+New-Item -ItemType Directory -Force $printers | Out-Null
+Get-ChildItem (Join-Path $source 'printers') -File -Filter '*.py' | Copy-Item -Destination $printers
 
 Write-Host "Installed CuraMCPServer into $pluginDir"
 Write-Host "Restart Cura $($target.Name). The server listens on http://127.0.0.1:7789/mcp"

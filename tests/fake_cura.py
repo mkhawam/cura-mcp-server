@@ -1724,6 +1724,27 @@ class OctoPrintOutputDevice(PrinterOutputDevice):
         threading.Timer(0.6 if self.polling_error else 0.3, lambda: self._env.app.callLater(finished)).start()
 
 
+def cfs_status():
+    """box and filament_rack as the K2 Pro reported them: one CFS unit, white PLA in 1A, black PETG in 1C."""
+    empty_unit = {"state": "None", "filament": "None", "temperature": "None", "dry_and_humidity": "None",
+                  "version": "-1", "sn": "-1", "mode": "-1", "vender": ["-1"] * 4, "remain_len": ["-1"] * 4,
+                  "color_value": ["-1"] * 4, "material_type": ["-1"] * 4, "uuid": "None",
+                  "change_color_num": [-1] * 4, "type": "None"}
+    box = {"filament": 1, "state": "connect", "auto_refill": 1, "enable": 1, "filament_useup": 1,
+           "same_material": [["001001", "0ffffff", ["T1A"], "PLA"], ["003001", "0000000", ["T1C"], "PETG"]],
+           "map": dict(("T%d%s" % (n, c), "T%d%s" % (n, c)) for n in range(1, 5) for c in "ABCD"),
+           "T1": {"state": "connect", "filament": "None", "temperature": "24", "dry_and_humidity": "39",
+                  "version": "1.5.3", "sn": "SERIAL-NUMBER", "mode": "0",
+                  "vender": ["unknown", "none", "Creality", "none"], "remain_len": ["-1", "0", "212", "0"],
+                  "color_value": ["0ffffff", "-1", "0000000", "-1"], "material_type": ["001001", "-1", "003001", "-1"],
+                  "uuid": [1, 2, 3], "change_color_num": [-1, -1, -1, -1], "type": "CFS"}}
+    for unit in ("T2", "T3", "T4"):
+        box[unit] = dict(empty_unit)
+    rack = {"vender": "-1", "color_value": "-1", "material_type": "-1", "remain_material_color": "0FFFFFF",
+            "remain_material_type": "101001", "remain_material_velocity": 575.0}
+    return {"box": box, "filament_rack": rack}
+
+
 class KlipperAPI:
     """Moonraker's own API for a fake Klipper printer (the K2 Pro): server/info, printer/objects/query and
     printer/print/pause|resume|cancel. Subclasses keep the print state in _klipper_state/_set_klipper_state."""
@@ -1735,6 +1756,8 @@ class KlipperAPI:
         self.ignore_control = False  # accept job commands without the state changing
         self.control_error = None  # (status, message) Moonraker answers job commands with
         self.layer_info = {"total_layer": 3, "current_layer": 2}
+        self.cfs = cfs_status()  # the Klipper objects of a K2's filament system; None for a printer without one
+        self.webcams = []  # Moonraker's webcam list (none on a K2)
 
     def native(self, method, path):
         if not self.native_status:
@@ -1742,6 +1765,8 @@ class KlipperAPI:
         if method == "GET" and path == "server/info":
             return 200, json.dumps({"result": {"klippy_connected": True, "klippy_state": self.klippy,
                                                "api_version_string": "1.0.5"}}).encode("utf-8")
+        if method == "GET" and path == "server/webcams/list":
+            return 200, json.dumps({"result": {"webcams": self.webcams}}).encode("utf-8")
         if method == "GET" and path.startswith("printer/objects/query?"):
             state = self.klipper_state or self._klipper_state()
             active = self.uploaded is not None and state != "standby"
@@ -1761,6 +1786,11 @@ class KlipperAPI:
                 "heater_bed": {"temperature": 60.2 if state == "printing" else 28.0,
                                "target": 60.0 if state == "printing" else 0.0},
             }
+            if self.cfs:
+                status.update(json.loads(json.dumps(self.cfs)))
+            # Like Klipper: only the objects asked for, and unknown objects are left out.
+            wanted = [part.split("=")[0] for part in path.split("?", 1)[1].split("&")]
+            status = {name: value for name, value in status.items() if name in wanted}
             return 200, json.dumps({"result": {"eventtime": 1.0, "status": status}}).encode("utf-8")
         if method == "POST" and path.startswith("printer/print/"):
             if self.control_error:

@@ -95,6 +95,9 @@ fi
 
 mkdir -p "$plugin_dir"
 cp "$source_dir"/*.py "$source_dir"/plugin.json "$plugin_dir"/
+# Printer connections and accessories live in a package of their own.
+mkdir -p "$plugin_dir/printers"
+cp "$source_dir"/printers/*.py "$plugin_dir/printers"/
 chmod +x "$plugin_dir/cura_mcp_bridge.py"
 
 echo "Installed CuraMCPServer into $plugin_dir"

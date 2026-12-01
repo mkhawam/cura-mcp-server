@@ -23,7 +23,10 @@ import fake_cura  # noqa: E402
 
 ENV = fake_cura.install()  # fake modules must exist before cura_tools is imported
 
-from CuraMCPServer import cura_tools, tool_defs  # noqa: E402
+from CuraMCPServer import tool_defs  # noqa: E402
+from CuraMCPServer.printers import creality, moonraker as moonraker_printers  # noqa: E402
+
+REAL_PROBE_WEBRTC = creality.probe_webrtc
 from CuraMCPServer.cura_tools import CuraTools  # noqa: E402
 from CuraMCPServer.http_transport import MCPServerRunner  # noqa: E402
 from CuraMCPServer.main_thread import MainThreadDispatcher  # noqa: E402
@@ -72,6 +75,10 @@ class ServerTestCase(unittest.TestCase):
         self._ids = 0
         self.tmp = tempfile.mkdtemp(prefix="cura-mcp-test-")
         os.environ["CURA_MCP_HISTORY_DIR"] = os.path.join(self.tmp, "history")
+        # The fake printers' addresses are real ones on the user's network: never probe them from a test.
+        patcher = mock.patch.object(creality, "probe_webrtc", lambda host, timeout, port=None: False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def tearDown(self):
         self.runner.stop()
@@ -752,6 +759,13 @@ class CameraServer:
             def do_GET(self):  # noqa: N802
                 path, _, query = self.path.partition("?")
                 seen.append(self.headers.get("Authorization"))
+                if path == "/call/webrtc_local":  # Creality's WebRTC signalling endpoint answers a GET with {}
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                    return
                 if not path.startswith(("/webcam/", "/auth/", "/streamonly/")):
                     self.send_response(404)
                     self.end_headers()
@@ -1024,6 +1038,18 @@ class MoonrakerTests(ServerTestCase):
         self.ok("slice")
         return self.ok("send_to_printer", confirm=True)
 
+    def test_camera_from_moonraker_webcam_list(self):
+        self.assertIn("No camera is set up", self.err("get_webcam_snapshot"))
+        camera = CameraServer()
+        self.addCleanup(camera.stop)
+        self.device.webcams = [{"name": "nozzle", "stream_url": camera.base + "/webcam/?action=stream",
+                                "snapshot_url": camera.base + "/webcam/?action=snapshot"}]
+        result, text = self.call("get_webcam_snapshot", include_status=False)
+        self.assertFalse(result["isError"], text)
+        info = json.loads(text)
+        self.assertEqual((info["device"], info["camera"]), ("octoprint_k2", "nozzle"))
+        self.assertTrue(info["source"].endswith("action=snapshot"))
+
     def test_detected_and_progress_read_from_moonraker(self):
         idle = self.ok("get_print_progress")
         self.assertEqual(idle["moonraker"], {"state": "standby", "file": None})
@@ -1075,7 +1101,7 @@ class MoonrakerTests(ServerTestCase):
     def test_unconfirmed_and_refused_commands(self):
         self.send()
         self.device.ignore_control = True
-        with mock.patch.object(cura_tools, "MOONRAKER_CONFIRM_S", 1.2):
+        with mock.patch.object(moonraker_printers, "CONFIRM_S", 1.2):
             paused = self.ok("pause_print")
         self.assertFalse(paused["confirmed"])
         self.assertIn("still reports 'printing'", paused["warning"])
@@ -1085,6 +1111,16 @@ class MoonrakerTests(ServerTestCase):
         self.assertIn("Moonraker refused to resume the print", text)
         self.assertIn("Print is not paused", text)
         self.assertNotIn("Traceback", text)
+
+    def test_loaded_materials_without_klipper(self):
+        # OctoPrint itself reports no loaded filament: only Cura's side.
+        devices = self.env.app.output_devices.devices
+        index = next(i for i, d in enumerate(devices) if d.getId() == "octoprint_k2")
+        devices[index] = fake_cura.OctoPrintOutputDevice(self.env)
+        loaded = self.ok("get_loaded_materials")
+        self.assertNotIn("accessories", loaded)
+        self.assertIn("Only Klipper printers", loaded["notes"][0])
+        self.assertEqual(loaded["cura_extruders"][0]["material_type"], "PLA")
 
     def test_unreachable_server_is_not_guessed(self):
         self.send()
@@ -1163,6 +1199,104 @@ class MoonrakerPluginTests(ServerTestCase):
 
         self.device.native_status = 0
         self.assertIn("Couldn't reach the printer", self.err("send_to_printer", confirm=True))
+
+    def test_loaded_materials_from_cfs(self):
+        result, text = self.call("get_loaded_materials")
+        self.assertFalse(result["isError"], text)
+        self.assertNotIn("SECRET-API-KEY", text)
+        self.assertNotIn("SERIAL-NUMBER", text)
+        loaded = json.loads(text)
+        cfs = loaded["accessories"][0]
+        self.assertEqual((cfs["accessory"], cfs["state"], cfs["auto_refill"], cfs["loaded_slots"]),
+                         ("cfs", "connect", True, 2))
+        self.assertEqual(len(cfs["units"]), 1)  # units 2-4 aren't connected
+        slots = cfs["units"][0]["slots"]
+        self.assertEqual([(s["slot"], s["tool"], s["loaded"]) for s in slots],
+                         [("1A", "T0", True), ("1B", "T1", False), ("1C", "T2", True), ("1D", "T3", False)])
+        self.assertEqual({k: slots[0][k] for k in ("material", "colour", "cura_extruder", "matches_cura")},
+                         {"material": "PLA", "colour": "#ffffff", "cura_extruder": 0, "matches_cura": True})
+        self.assertNotIn("vendor", slots[0])  # "unknown"
+        self.assertEqual((slots[2]["material"], slots[2]["vendor"], slots[2]["remaining_reported"]),
+                         ("PETG", "Creality", 212))
+        self.assertNotIn("cura_extruder", slots[2])  # Cura's printer has one extruder
+        self.assertEqual(cfs["units"][0]["humidity_pct"], 39)
+        self.assertEqual(cfs["external_spool"], {"loaded": False})
+        self.assertIn("one extruder", loaded["notes"][0])
+        self.assertEqual(loaded["cura_extruders"][0]["material_type"], "PLA")
+        self.assertIn(("GET", "printer/objects/query?box&filament_rack"), self.device.native_requests)
+
+        self.device.cfs["box"]["T1"]["material_type"][0] = "003001"  # PETG in 1A, Cura still set to PLA
+        slots = self.ok("get_loaded_materials")["accessories"][0]["units"][0]["slots"]
+        self.assertEqual((slots[0]["material"], slots[0]["cura_material"], slots[0]["matches_cura"]),
+                         ("PETG", "Generic PLA", False))
+
+        self.device.cfs = None
+        self.assertEqual(self.ok("get_loaded_materials")["notes"], ["The printer reports no filament system."])
+
+    def test_camera_from_moonraker_webcam_list(self):
+        camera = CameraServer()
+        self.addCleanup(camera.stop)
+        self.device.webcams = [
+            {"name": "off", "enabled": False, "stream_url": camera.base + "/webcam/?action=stream"},
+            {"name": "chamber", "enabled": True, "service": "mjpegstreamer-adaptive", "rotation": 90,
+             "flip_horizontal": True, "flip_vertical": False,
+             "stream_url": camera.base + "/streamonly/?action=stream", "snapshot_url": ""}]
+        result, text = self.call("get_webcam_snapshot", include_status=False)
+        self.assertFalse(result["isError"], text)
+        info = json.loads(text)
+        self.assertEqual((info["camera"], info["camera_from"]), ("chamber", "Moonraker's webcam list"))
+        self.assertIn("flipped horizontally", info["orientation"])
+        data = base64.b64decode(next(c for c in result["content"] if c["type"] == "image")["data"])
+        self.assertIn(b"mirror-h,rotate90", data)
+        self.assertNotIn("SECRET-API-KEY", text)
+
+        # The plugin's own camera comes first; when it fails, the next camera is used and the failure reported.
+        self.device.activePrinter.cameraUrl = fake_cura.QUrl(camera.base + "/missing/?action=stream")
+        info = json.loads(self.call("get_webcam_snapshot", include_status=False)[1])
+        self.assertEqual((info["camera"], info["cameras"]), ("chamber", ["default", "chamber"]))
+        self.assertIn("Not Found", info["skipped_cameras"][0])
+        self.assertIn("No camera 'side'", self.err("get_webcam_snapshot", camera="side"))
+        self.assertIn("Couldn't get an image", self.err("get_webcam_snapshot", camera="default"))
+
+    def test_creality_webrtc_camera_is_explained(self):
+        probed = []
+
+        def probe(host, timeout):
+            probed.append(host)
+            return True
+
+        with mock.patch.object(creality, "probe_webrtc", probe):
+            message = self.err("get_webcam_snapshot")
+        self.assertEqual(probed, ["k2.home.arpa"])
+        self.assertIn("No camera is set up", message)
+        self.assertIn("WebRTC-only", message)
+        self.assertIn("webrtc:http://k2.home.arpa:8000/call/webrtc_local#format=creality", message)
+
+        # A broken camera URL (e.g. Fluidd's /webcam/ with no camera behind it) gets the same explanation.
+        self.device.activePrinter.cameraUrl = fake_cura.QUrl("http://127.0.0.1:9/webcam/?action=stream")
+        with mock.patch.object(creality, "probe_webrtc", lambda host, timeout: True):
+            message = self.err("get_webcam_snapshot")
+        self.assertIn("Couldn't get an image", message)
+        self.assertIn("WebRTC-only", message)
+
+        with mock.patch.object(creality, "probe_webrtc", lambda host, timeout: False):
+            self.assertNotIn("WebRTC", self.err("get_webcam_snapshot"))
+
+    def test_webrtc_probe_and_relative_webcam_urls(self):
+        camera = CameraServer()
+        self.addCleanup(camera.stop)
+        port = int(camera.base.rsplit(":", 1)[1])
+        self.assertTrue(REAL_PROBE_WEBRTC("127.0.0.1", 3, port=port))
+        self.assertFalse(REAL_PROBE_WEBRTC("127.0.0.1", 3, port=int(self.url.rsplit(":", 1)[1].split("/")[0])))
+        camera.stop()
+        self.assertFalse(REAL_PROBE_WEBRTC("127.0.0.1", 3, port=port))
+        self.assertEqual(moonraker_printers._absolute("/webcam/?action=stream", "http://k2.home.arpa:7125/"),
+                         "http://k2.home.arpa/webcam/?action=stream")
+        self.assertEqual(moonraker_printers._absolute("webcam2/?action=snapshot", "http://[fe80::1]:7125/"),
+                         "http://[fe80::1]/webcam2/?action=snapshot")
+        self.assertEqual(moonraker_printers._absolute("https://cam.local/x.jpg", "http://k2:7125/"),
+                         "https://cam.local/x.jpg")
+        self.assertIsNone(moonraker_printers._absolute("", "http://k2:7125/"))
 
     def test_camera_from_plugin_setting(self):
         self.assertIn("Camera URL setting", self.err("get_webcam_snapshot"))

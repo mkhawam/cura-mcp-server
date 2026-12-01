@@ -989,8 +989,8 @@ TOOLS = [
         "description": (
             "Where the running print is: the layer being printed (1-based, like preview_layers), its height and "
             "the feature (e.g. WALL-OUTER, FILL, SUPPORT), plus temperatures, completion and time left. Works "
-            "with OctoPrint and with Klipper printers that Cura reaches through Moonraker's OctoPrint emulation "
-            "(read from Moonraker's own API). The layer is known when the printing file was sliced in this Cura "
+            "with OctoPrint and with Klipper printers that Cura reaches through Moonraker (the Moonraker plugin or "
+            "Moonraker's OctoPrint emulation; read from Moonraker's own API). The layer is known when the printing file was sliced in this Cura "
             "(sent with send_to_printer or Cura's print button). Also says which print-history entry the job "
             "belongs to."
         ),
@@ -1003,6 +1003,27 @@ TOOLS = [
             "additionalProperties": False,
         },
         "annotations": dict(_ann(True, title="Get print progress"), openWorldHint=True),
+    },
+    {
+        "name": "get_loaded_materials",
+        "title": "Get loaded materials",
+        "description": (
+            "Which filaments the printer has loaded, next to the materials Cura's extruders are set to. For a "
+            "Creality K2 with its filament system (CFS) this lists every unit and slot (1A-4D): loaded or empty, "
+            "material type, colour, vendor, plus the external spool, and the tool number slicers use for each slot "
+            "(T0 = 1A, T1 = 1B, ...) with the Cura extruder of that number and whether its material type matches. "
+            "Use it before printing to check Cura uses what is loaded, and to plan which slot prints which object "
+            "in a multi-material print. Read only."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "device": _DEVICE,
+                "timeout_s": {"type": "number", "minimum": 2, "maximum": 60, "default": 10},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": dict(_ann(True, title="Get loaded materials"), openWorldHint=True),
     },
     {
         "name": "get_webcam_snapshot",

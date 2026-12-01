@@ -87,7 +87,7 @@ loaded." The Node alternative is `npx mcp-remote http://127.0.0.1:7789/mcp`.
 
 ## Tools
 
-50 tools. Read-only ones are marked as such to clients; destructive ones (`clear_build_plate`,
+51 tools. Read-only ones are marked as such to clients; destructive ones (`clear_build_plate`,
 `delete_object`, `reset_settings`, `remove_printer`, `delete_custom_profile`, `send_to_printer`,
 `cancel_print`) carry the destructive hint, and the ones that can't be undone require `confirm: true`.
 
@@ -161,6 +161,7 @@ loaded." The Node alternative is `npx mcp-remote http://127.0.0.1:7789/mcp`.
 | Tool | What it does |
 | --- | --- |
 | `get_print_progress` | The layer being printed, its height and feature (wall, infill, support), temperatures and time left |
+| `get_loaded_materials` | The filament loaded in the printer (e.g. each slot of a Creality CFS) next to Cura's extruder materials |
 | `get_webcam_snapshot` | A photo from the printer's webcam, plus the progress at that moment |
 | `log_print` | Record how a print turned out: outcome, rating, defects, notes, a lesson for next time, photos |
 | `get_print_history` | Past prints with their printer, material, settings and outcome; filter by defect, material, printer |
@@ -247,9 +248,20 @@ plugin still adds its key (the MCP server never reads it):
   upload. The plugin's own options decide what happens: with its upload dialog on, the job waits for you
   in Cura; with "start print job" on, it starts printing (`get_printer_status` shows both under
   `moonraker`).
-- Cameras: with the Moonraker plugin, `get_webcam_snapshot` uses its Camera URL setting (an MJPEG
-  stream or snapshot URL). Moonraker's OctoPrint emulation always reports `/webcam/?action=stream`,
-  which only works if the printer serves a stream there (the K2 Pro doesn't).
+- Cameras: `get_webcam_snapshot` tries the Moonraker plugin's Camera URL setting first, then the webcams
+  configured in Moonraker (`[webcam]` sections, which Mainsail and Fluidd also edit). It uses the first
+  camera that gives a picture and reports any it skipped. Relative webcam URLs go to the printer's web
+  frontend on port 80.
+- The K2's camera only streams over WebRTC (port 8000) and has no snapshot or MJPEG address. Cura has no
+  WebRTC or H.264 decoder, so the server can't take a picture from it directly. It recognises this camera
+  and says so instead of just failing. To get pictures, run a relay such as go2rtc (with ffmpeg) with the
+  source `webrtc:http://<printer>:8000/call/webrtc_local#format=creality`, and enter the relay's JPEG
+  address as the printer's camera (the plugin's Camera URL, or a webcam in Moonraker).
+- `get_loaded_materials` reads the Creality Filament System (CFS) of K2 printers: every connected unit
+  and slot (1A-4D) with material, colour and vendor, the external spool, and the tool number slicers use
+  for each slot (T0 = 1A, T1 = 1B, ...). It compares each loaded slot with the Cura extruder of that
+  number. Cura's built-in profiles for these printers have one extruder, so only T0 (slot 1A) is used
+  unless the Cura printer has one extruder per slot.
 - Cura only creates the connection for the active printer, so make the Klipper printer active in Cura
   to watch or control it.
 
@@ -264,7 +276,8 @@ layer), so OctoPrint's copy can be slightly larger; then the layer is estimated 
 file and marked `approximate`. For other files you get OctoPrint's percentage and time left only.
 
 **Camera.** `get_webcam_snapshot` grabs a frame from the webcam that OctoPrint reports and Cura shows in
-its Monitor tab (the snapshot URL if there is one, otherwise the first frame of the stream). The image
+its Monitor tab (the snapshot URL if there is one, otherwise the first frame of the stream). Klipper
+printers are covered in the section above. The image
 is rotated and mirrored the way Cura shows it, and comes with the current layer and temperatures. An AI
 client can compare it with `preview_layers` at the same layer, and check the first layers, spaghetti,
 warping or layer shifts. If OctoPrint uses an HTTP login, it's used for the camera but never shown.
@@ -346,9 +359,21 @@ CuraMCPServer/
   mcp_protocol.py            JSON-RPC/MCP dispatcher for both protocol eras (no Cura imports)
   tool_defs.py               tool schemas and server instructions (pure data)
   cura_tools.py              tool handlers; all Cura API calls live here
+  printers/                  one module per printer connection plugin, plus accessories:
+    common.py                the Connection interface every connection implements
+    octoprint.py             OctoPrint Connection plugin (and detecting Moonraker behind it)
+    moonraker.py             Klipper through Moonraker: job, status, job control, the Moonraker plugin
+    cfs.py                   Creality Filament System, read from Klipper's box and filament_rack objects
   main_thread.py             runs calls on Qt's main thread via Application.callLater
   cura_mcp_bridge.py         stdio-to-HTTP bridge for stdio-only clients
 ```
+
+What depends on the printer's Cura plugin (how to send it an API request, read its job, follow an
+upload, find its camera) is behind `printers.connection_for(device)`. To support another printer plugin,
+add a `Connection` subclass and list it in `printers.CONNECTIONS`; to support another Klipper accessory,
+add a module with `OBJECTS` and `read(status)` and list it in `printers/moonraker.py`'s `ACCESSORIES`.
+A connection can add cameras the server lists (`discover_cameras`) and explain a camera it can't read
+(`camera_hint`; `printers/creality.py` recognises Creality's WebRTC camera).
 
 HTTP requests are handled on worker threads; every scene, settings or backend call is marshalled onto
 Cura's Qt main thread. Slicing and file loading are awaited from the worker thread by listening to
@@ -363,5 +388,5 @@ python -m unittest discover -s tests -t .
 ```
 
 They cover both protocol eras, header validation, Origin/Host/token checks, every tool against a
-fake scene, backend, printer registry, OctoPrint device and webcam server, and the stdio bridge run as a
-subprocess.
+fake scene, backend, printer registry, OctoPrint and Moonraker devices (with a filament system) and
+webcam server, and the stdio bridge run as a subprocess.
